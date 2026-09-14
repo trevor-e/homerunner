@@ -447,6 +447,28 @@ impl Store {
         })
     }
 
+    /// Timestamp of the most recent job per repo, so a restarted supervisor
+    /// resumes the post-job warm window instead of forgetting it.
+    pub fn last_job_at(&self) -> std::collections::HashMap<String, f64> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT repo, MAX(COALESCE(completed_at, started_at)) FROM jobs GROUP BY repo",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+        }) else {
+            return out;
+        };
+        for (repo, ts) in rows.filter_map(|r| r.ok()) {
+            if let Some(ts) = ts {
+                out.insert(repo, ts);
+            }
+        }
+        out
+    }
+
     pub fn event(&self, level: &str, source: &str, msg: &str) {
         let _ = self.db.execute(
             "INSERT INTO events (ts, level, source, msg) VALUES (?1, ?2, ?3, ?4)",

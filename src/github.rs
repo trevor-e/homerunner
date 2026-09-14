@@ -1,6 +1,7 @@
-//! GitHub REST client. Every call is event-driven (spawn, busy transition,
-//! startup sweep, daily staleness check) — the supervisor never polls for
-//! work; runners hear about jobs over their own long-poll to GitHub's broker.
+//! GitHub REST client. Calls are event-driven (spawn, busy transition,
+//! startup sweep, daily staleness check) plus the scheduler's slow
+//! queued-jobs poll for repos that can burst; listening runners hear about
+//! jobs over their own long-poll to GitHub's broker.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};

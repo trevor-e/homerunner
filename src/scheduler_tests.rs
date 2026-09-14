@@ -3,12 +3,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
 fn repo(name: &str, reserved: u32, max: u32) -> RepoConfig {
+    warm_repo(name, reserved, 1, 30, max)
+}
+
+fn warm_repo(name: &str, reserved: u32, warm: u32, warm_for_min: u64, max: u32) -> RepoConfig {
     RepoConfig {
         repo: name.into(),
         runtime: crate::config::RuntimeKind::Docker,
         labels: vec!["self-hosted".into()],
         image: "runner:test".into(),
         reserved,
+        warm,
+        warm_for_min,
         max,
         job_timeout_min: 60,
         caffeinate: false,
@@ -33,7 +39,6 @@ fn app(repos: Vec<RepoConfig>, max_total_runners: u32) -> Arc<App> {
         service_log_max_bytes: 10 * 1024 * 1024,
         service_log_backups: 3,
         poll_interval_s: 30,
-        idle_decay_min: 10,
         docker_cache_max_age_days: 30,
         auth_source: "env:HOMERUNNER_TEST_TOKEN".into(),
         python_version: "3.13".into(),
@@ -179,4 +184,103 @@ fn cache_volume_names_do_not_collide_when_repo_slugs_do() {
         cache_volume_name("owner/project", 1),
         cache_volume_name("owner/project", 1)
     );
+}
+
+fn listener(rc: &RepoConfig, created_at: f64) -> RunnerInfo {
+    let mut info = RunnerInfo::new(rc.clone(), RunnerState::Listening, "c".into());
+    info.created_at = created_at;
+    info
+}
+
+#[test]
+fn baseline_is_reserved_until_a_job_runs() {
+    let rc = warm_repo("owner/project", 0, 1, 30, 2);
+    let app = app(vec![rc.clone()], 4);
+    assert_eq!(app.floor(&rc), 0);
+    assert_eq!(app.warm_until(&rc), None);
+
+    app.touch_job(&rc.repo);
+    assert_eq!(app.floor(&rc), 1);
+    let until = app.warm_until(&rc).unwrap();
+    assert!((until - now() - 30.0 * 60.0).abs() < 2.0);
+}
+
+#[test]
+fn warm_window_closes_after_warm_for_min() {
+    let rc = warm_repo("owner/project", 0, 1, 30, 2);
+    let app = app(vec![rc.clone()], 4);
+    app.last_job_at
+        .lock()
+        .unwrap()
+        .insert(rc.repo.clone(), now() - 31.0 * 60.0);
+    assert_eq!(app.floor(&rc), 0);
+    app.last_job_at
+        .lock()
+        .unwrap()
+        .insert(rc.repo.clone(), now() - 29.0 * 60.0);
+    assert_eq!(app.floor(&rc), 1);
+}
+
+#[test]
+fn reserved_is_a_24_7_floor_and_never_undercut_by_warm() {
+    let rc = warm_repo("owner/project", 2, 1, 30, 3);
+    let app = app(vec![rc.clone()], 4);
+    assert_eq!(app.floor(&rc), 2);
+    app.touch_job(&rc.repo);
+    assert_eq!(app.floor(&rc), 2);
+    assert_eq!(
+        app.warm_until(&rc),
+        None,
+        "warm <= reserved opens no window"
+    );
+}
+
+#[test]
+fn warm_zero_or_zero_minutes_means_never_warm() {
+    for rc in [
+        warm_repo("owner/project", 0, 0, 30, 1),
+        warm_repo("owner/project", 0, 1, 0, 1),
+    ] {
+        let app = app(vec![rc.clone()], 4);
+        app.touch_job(&rc.repo);
+        assert_eq!(app.floor(&rc), 0);
+    }
+}
+
+#[test]
+fn decay_spares_young_runners_above_the_floor() {
+    // A burst-spawned runner outside any warm window: floor 0, but it must
+    // get its grace to pick up the queued job it was started for.
+    let rc = warm_repo("owner/project", 0, 1, 30, 2);
+    let ts = now();
+    let mut runners = HashMap::new();
+    runners.insert("young".to_string(), listener(&rc, ts - 20.0));
+    assert!(decay_candidates(&runners, &[(rc.clone(), 0)], ts).is_empty());
+}
+
+#[test]
+fn decay_takes_oldest_idle_beyond_floor_once_window_passes() {
+    let rc = warm_repo("owner/project", 0, 1, 30, 3);
+    let ts = now();
+    let mut runners = HashMap::new();
+    runners.insert("oldest".to_string(), listener(&rc, ts - 45.0 * 60.0));
+    runners.insert("old".to_string(), listener(&rc, ts - 35.0 * 60.0));
+    runners.insert("young".to_string(), listener(&rc, ts - 5.0 * 60.0));
+    let mut busy = listener(&rc, ts - 40.0 * 60.0);
+    busy.state = RunnerState::Busy;
+    runners.insert("busy".to_string(), busy);
+
+    // Window open (floor 1): 4 live, 3 above floor, but only the two aged
+    // past the window are eligible; oldest first.
+    let got = decay_candidates(&runners, &[(rc.clone(), 1)], ts);
+    assert_eq!(got, vec!["oldest".to_string(), "old".to_string()]);
+
+    // Window closed (floor 0): still just the aged ones; the young one keeps
+    // its grace. A runner already marked decaying isn't re-picked.
+    runners.get_mut("oldest").unwrap().decaying = true;
+    let got = decay_candidates(&runners, &[(rc.clone(), 0)], ts);
+    assert_eq!(got, vec!["old".to_string()]);
+
+    // At or under the floor nothing decays.
+    assert!(decay_candidates(&runners, &[(rc, 4)], ts).is_empty());
 }

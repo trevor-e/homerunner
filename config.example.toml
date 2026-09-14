@@ -28,7 +28,9 @@ node = "24.14.0"               # baked into the actions/setup-node tool cache
 runtime = "docker"             # "docker" | "apple-container" (requires Apple Silicon)
 labels = ["self-hosted", "linux", "x64"]
 image = "homerunner-runner:local"
-reserved = 1                   # warm listeners always alive (0 = fully on-demand)
+reserved = 0                   # listeners kept alive 24/7 (0 = idle machine runs no containers)
+warm = 1                       # listeners kept alive after a job, for push-latency follow-ups...
+warm_for_min = 30              # ...this long after the repo's last job, then decay to `reserved`
 max = 2                        # burst ceiling; queued jobs scale the pool up to this
 job_timeout_min = 120          # kill + respawn a wedged busy runner
 caffeinate = true              # keep the Mac awake while a job is running
@@ -36,15 +38,19 @@ caffeinate = true              # keep the Mac awake while a job is running
 docker_layer_cache = false     # opt in: persistent /var/lib/docker, isolated per repo + slot
 
 [[repos]]
-repo = "trevor-e/adulting"
-reserved = 2
+repo = "trevor-e/adulting"     # busy repo: two listeners for an hour after each job
+warm = 2
+warm_for_min = 60
 max = 3
 
 [[repos]]
-repo = "trevor-e/sidequest"    # low-traffic repo: no idle cost, ~30s pickup latency
-reserved = 0
+repo = "trevor-e/sidequest"    # low-traffic repo: never warm, ~30s pickup latency
+warm = 0
 max = 1
 
+# [[repos]]
+# repo = "you/latency-critical" # classic warm pool: one listener 24/7
+# reserved = 1
 # Optional local guardrails. Scope fields are exact matches and may be omitted.
 # Each rule emits a `monitor_alert` event at most once per job. Retention uses
 # the same bounded workspace budget as keep_failed_workspaces.

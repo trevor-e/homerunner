@@ -283,11 +283,19 @@ function renderAttention() {
   $("attention-github").href = github;
 }
 
+// "warm 27m" while the post-job window is open; otherwise what the repo
+// falls back to (nothing, or its 24/7 reserved listeners).
+function warmState(r) {
+  if (r.warm_until) return `warm ${Math.max(1, Math.ceil((r.warm_until - now()) / 60))}m`;
+  if (r.reserved) return `${r.reserved} reserved 24/7`;
+  return r.warm ? `idle · warm ${r.warm} for ${r.warm_for_min}m after a job` : "on demand";
+}
+
 function renderRepos() {
   $("repo-meta").textContent = `${snapshot.repos.length} CONFIGURED`;
   $("repos").innerHTML = snapshot.repos.map(r => {
     const pct = r.max ? Math.min(100, r.live / r.max * 100) : 0;
-    return `<article class="repo-card"><div class="repo-name" title="${esc(r.repo)}">${esc(r.repo)}</div><div class="repo-runtime">${esc(r.runtime)} runtime</div><div class="capacity-row"><b class="num">${r.live}<span> / ${r.max}</span></b><span>${r.reserved} warm reserved</span></div><div class="bar"><span style="width:${pct}%"></span></div></article>`;
+    return `<article class="repo-card"><div class="repo-name" title="${esc(r.repo)}">${esc(r.repo)}</div><div class="repo-runtime">${esc(r.runtime)} runtime</div><div class="capacity-row"><b class="num">${r.live}<span> / ${r.max}</span></b><span>${warmState(r)}</span></div><div class="bar"><span style="width:${pct}%"></span></div></article>`;
   }).join("") || `<div class="empty">No repositories configured.</div>`;
 }
 

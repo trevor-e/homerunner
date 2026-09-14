@@ -26,6 +26,8 @@ struct RepoDefaults {
     labels: Option<Vec<String>>,
     image: Option<String>,
     reserved: Option<u32>,
+    warm: Option<u32>,
+    warm_for_min: Option<u64>,
     max: Option<u32>,
     job_timeout_min: Option<u64>,
     caffeinate: Option<bool>,
@@ -56,7 +58,6 @@ struct SupervisorSection {
     service_log_max_mb: Option<u64>,
     service_log_backups: Option<u32>,
     poll_interval_s: Option<u64>,
-    idle_decay_min: Option<u64>,
     docker_cache_max_age_days: Option<u64>,
 }
 
@@ -111,8 +112,16 @@ pub struct RepoConfig {
     pub runtime: RuntimeKind,
     pub labels: Vec<String>,
     pub image: String,
-    /// Warm listeners always kept alive (0 = fully on-demand).
+    /// Listeners kept alive 24/7 regardless of activity (0 = none; the
+    /// default, so an idle machine runs no containers at all).
     pub reserved: u32,
+    /// Listeners kept alive for `warm_for_min` after the repo's last job, so
+    /// a burst of pushes gets push-latency pickups without paying for a
+    /// warm runner overnight.
+    pub warm: u32,
+    /// Length of that post-job warm window, in minutes. Doubles as how long
+    /// any idle listener above the 24/7 floor survives before decaying.
+    pub warm_for_min: u64,
     /// Burst ceiling: the poller may scale up to this many concurrent runners.
     pub max: u32,
     pub job_timeout_min: u64,
@@ -151,8 +160,6 @@ pub struct Config {
     pub service_log_backups: u32,
     /// Queued-jobs poll cadence for repos that can burst (max > reserved).
     pub poll_interval_s: u64,
-    /// Minutes an idle burst runner (beyond reserved) lives before decay.
-    pub idle_decay_min: u64,
     /// Remove unused per-slot Docker caches after this many days (0 = off).
     pub docker_cache_max_age_days: u64,
     pub auth_source: String,
@@ -205,7 +212,9 @@ pub fn load(path: &Path) -> Result<Config> {
                 .clone()
                 .or_else(|| d.image.clone())
                 .unwrap_or_else(|| "homerunner-runner:local".into()),
-            reserved: o.reserved.or(d.reserved).unwrap_or(1),
+            reserved: o.reserved.or(d.reserved).unwrap_or(0),
+            warm: o.warm.or(d.warm).unwrap_or(1),
+            warm_for_min: o.warm_for_min.or(d.warm_for_min).unwrap_or(30),
             max: o.max.or(d.max).unwrap_or(2),
             job_timeout_min: o.job_timeout_min.or(d.job_timeout_min).unwrap_or(120),
             caffeinate: o
@@ -232,6 +241,14 @@ pub fn load(path: &Path) -> Result<Config> {
                 rc.repo,
                 rc.max,
                 rc.reserved
+            );
+        }
+        if rc.max < rc.warm {
+            bail!(
+                "repo {}: max ({}) must be >= warm ({})",
+                rc.repo,
+                rc.max,
+                rc.warm
             );
         }
         if rc.max == 0 {
@@ -305,7 +322,6 @@ pub fn load(path: &Path) -> Result<Config> {
             .saturating_mul(1024 * 1024),
         service_log_backups: raw.supervisor.service_log_backups.unwrap_or(3),
         poll_interval_s: raw.supervisor.poll_interval_s.unwrap_or(30),
-        idle_decay_min: raw.supervisor.idle_decay_min.unwrap_or(10),
         docker_cache_max_age_days: raw.supervisor.docker_cache_max_age_days.unwrap_or(30),
         data_dir,
         auth_source: raw.auth.source.unwrap_or_else(|| "gh".into()),
@@ -354,7 +370,6 @@ event_history_days = 5
 service_log_max_mb = 8
 service_log_backups = 4
 poll_interval_s = 12
-idle_decay_min = 3
 
 [auth]
 source = "env:TEST_TOKEN"
@@ -368,6 +383,8 @@ runtime = "apple-container"
 labels = ["self-hosted", "arm64"]
 image = "runner:default"
 reserved = 1
+warm = 2
+warm_for_min = 45
 max = 3
 job_timeout_min = 45
 caffeinate = false
@@ -400,7 +417,6 @@ image = "runner:custom"
         assert_eq!(config.service_log_max_bytes, 8 * 1024 * 1024);
         assert_eq!(config.service_log_backups, 4);
         assert_eq!(config.poll_interval_s, 12);
-        assert_eq!(config.idle_decay_min, 3);
         assert_eq!(config.docker_cache_max_age_days, 30);
         assert_eq!(config.auth_source, "env:TEST_TOKEN");
         assert_eq!(config.python_version, "3.12");
@@ -412,6 +428,8 @@ image = "runner:custom"
         assert_eq!(first.labels, ["self-hosted", "arm64"]);
         assert_eq!(first.image, "runner:default");
         assert_eq!(first.reserved, 1);
+        assert_eq!(first.warm, 2);
+        assert_eq!(first.warm_for_min, 45);
         assert_eq!(first.max, 3);
         assert_eq!(first.job_timeout_min, 45);
         assert!(!first.caffeinate);
@@ -452,8 +470,23 @@ image = "runner:custom"
         assert_eq!(config.service_log_backups, 3);
         assert_eq!(config.docker_cache_max_age_days, 30);
         assert_eq!(config.repos[0].labels, ["self-hosted", "linux", "x64"]);
-        assert_eq!(config.repos[0].reserved, 1);
+        assert_eq!(config.repos[0].reserved, 0);
+        assert_eq!(config.repos[0].warm, 1);
+        assert_eq!(config.repos[0].warm_for_min, 30);
         assert_eq!(config.repos[0].max, 2);
+    }
+
+    #[test]
+    fn rejects_max_below_warm() {
+        let dir = TempDir::new("config-warm");
+        let path = write_config(
+            &dir,
+            "[[repos]]\nrepo = \"owner/project\"\nwarm = 3\nmax = 2\n",
+        );
+        assert!(load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("max (2) must be >= warm (3)"));
     }
 
     #[test]
@@ -565,6 +598,8 @@ retain_workspace = true
             labels: vec![],
             image: String::new(),
             reserved: 0,
+            warm: 1,
+            warm_for_min: 30,
             max: 1,
             job_timeout_min: 1,
             caffeinate: false,

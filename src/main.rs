@@ -24,7 +24,7 @@ const PLIST_LABEL: &str = "dev.highstorm.homerunner";
 #[command(
     name = "homerunner",
     version,
-    about = "Warm pool of ephemeral self-hosted GitHub Actions runners"
+    about = "Ephemeral self-hosted GitHub Actions runners, spawned on demand"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -463,10 +463,14 @@ async fn init(path: &std::path::Path, repos: &[String], rebuild: bool) -> Result
         let (runtime, arch) = platform_defaults(std::env::consts::OS, std::env::consts::ARCH);
         let repo_blocks: String = repos
             .iter()
-            .map(|repo| format!("\n[[repos]]\nrepo = \"{repo}\"\nreserved = 1\nmax = 2\n"))
+            .map(|repo| format!("\n[[repos]]\nrepo = \"{repo}\"\nmax = 2\n"))
             .collect();
         let config_body = format!(
-            "[toolchains]\npython = \"3.13.1\"\nnode = \"24.14.0\"\n\n[defaults]\nruntime = \"{runtime}\"\nlabels = [\"self-hosted\", \"linux\", \"{arch}\"]\n{repo_blocks}"
+            "[toolchains]\npython = \"3.13.1\"\nnode = \"24.14.0\"\n\n[defaults]\nruntime = \"{runtime}\"\nlabels = [\"self-hosted\", \"linux\", \"{arch}\"]\n\
+             # Idle baseline is no containers. After a job, `warm` listeners stay up for\n\
+             # `warm_for_min` (push-latency pickups), then decay. `reserved` listeners\n\
+             # (default 0) stay up 24/7 instead.\n\
+             warm = 1\nwarm_for_min = 30\n{repo_blocks}"
         );
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, config_body)?;
@@ -532,13 +536,27 @@ async fn status(cfg: config::Config) -> Result<()> {
     };
     let data: serde_json::Value = resp.json().await?;
     for repo in data["repos"].as_array().into_iter().flatten() {
+        let window = match repo["warm_until"].as_f64() {
+            Some(until) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs_f64();
+                format!(", warm for {}m", ((until - now) / 60.0).ceil().max(0.0))
+            }
+            None => String::new(),
+        };
         println!(
-            "{}: {} live (reserved {}, max {}, {})",
+            "{}: {} live (floor {}, reserved {}, warm {} x{}m, max {}, {}{})",
             repo["repo"].as_str().unwrap_or("?"),
             repo["live"],
+            repo["floor"],
             repo["reserved"],
+            repo["warm"],
+            repo["warm_for_min"],
             repo["max"],
             repo["runtime"].as_str().unwrap_or("?"),
+            window,
         );
     }
     for r in data["runners"].as_array().into_iter().flatten() {
@@ -752,6 +770,11 @@ fn install(config_path: &std::path::Path) -> Result<()> {
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <!-- Background: the supervisor yields CPU/IO to whatever the machine is
+       really for. Jobs run inside the container runtime, not under launchd's
+       throttle. -->
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
   <key>StandardOutPath</key><string>/dev/null</string>
   <key>StandardErrorPath</key><string>{log}</string>
   <key>EnvironmentVariables</key>

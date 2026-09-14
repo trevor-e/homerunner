@@ -1,9 +1,12 @@
-//! Warm-pool scheduler: keeps `reserved` ephemeral JIT runners listening per
-//! repo (event-driven — jobs reach runners over the runner's own long-poll,
-//! and the supervisor reacts to local container exits and log lines). Repos
-//! with `max > reserved` additionally get a slow queued-jobs poll that bursts
-//! the pool up to `max`; burst runners decay back to `reserved` when idle.
-//! A config where max == reserved everywhere never polls at all.
+//! Scheduler for ephemeral JIT runners. Baseline is nothing: no containers,
+//! just a slow queued-jobs poll per repo. A queued job spawns a runner; once
+//! a job has run, `warm` listeners stay up for `warm_for_min` (push-latency
+//! pickups for the follow-up pushes that usually come next), then decay back
+//! to the 24/7 `reserved` floor (default 0). Listeners are event-driven —
+//! jobs reach them over the runner's own long-poll, and the supervisor reacts
+//! to local container exits and log lines. The poll only runs for repos that
+//! can burst (max > reserved); a config where max == reserved everywhere
+//! never polls at all.
 
 use crate::config::{Config, RepoConfig};
 use crate::github::GitHub;
@@ -164,6 +167,8 @@ pub struct App {
     /// consume the payloads (`homerunner events --json`).
     pub change_tx: broadcast::Sender<Value>,
     caffeinate: Mutex<Option<tokio::process::Child>>,
+    /// Per repo, when a job last started or finished: opens the warm window.
+    last_job_at: Mutex<HashMap<String, f64>>,
     /// Reap outcomes for jobs whose id enrichment hadn't resolved yet,
     /// keyed by runner name; applied (and drained) when enrichment lands.
     pending_outcomes: Mutex<HashMap<String, Value>>,
@@ -187,10 +192,36 @@ impl App {
             backoff: Mutex::new(HashMap::new()),
             change_tx: broadcast::channel(64).0,
             caffeinate: Mutex::new(None),
+            last_job_at: Mutex::new(HashMap::new()),
             pending_outcomes: Mutex::new(HashMap::new()),
             cleanup_lock: tokio::sync::Mutex::new(()),
             service_log: service_log.map(Mutex::new),
         })
+    }
+
+    /// Note job activity on a repo: (re)opens its warm window.
+    fn touch_job(&self, repo: &str) {
+        self.last_job_at.lock().unwrap().insert(repo.into(), now());
+    }
+
+    /// End of the repo's warm window, if one is open.
+    fn warm_until(&self, rc: &RepoConfig) -> Option<f64> {
+        if rc.warm <= rc.reserved || rc.warm_for_min == 0 {
+            return None;
+        }
+        let last = *self.last_job_at.lock().unwrap().get(&rc.repo)?;
+        let until = last + rc.warm_for_min as f64 * 60.0;
+        (until > now()).then_some(until)
+    }
+
+    /// How many listeners the repo should have right now: `warm` inside the
+    /// post-job window, the 24/7 `reserved` floor outside it.
+    fn floor(&self, rc: &RepoConfig) -> u32 {
+        if self.warm_until(rc).is_some() {
+            rc.warm.max(rc.reserved)
+        } else {
+            rc.reserved
+        }
     }
 
     pub fn log(&self, level: &str, source: &str, msg: &str) {
@@ -301,8 +332,12 @@ impl App {
                 "repo": rc.repo,
                 "runtime": rc.runtime.name(),
                 "reserved": rc.reserved,
+                "warm": rc.warm,
+                "warm_for_min": rc.warm_for_min,
                 "max": rc.max,
                 "docker_layer_cache": rc.docker_layer_cache,
+                "floor": self.floor(rc),
+                "warm_until": self.warm_until(rc),
                 "live": runners.values()
                     .filter(|r| r.state.live() && r.repo_cfg.repo == rc.repo).count(),
             })).collect::<Vec<_>>(),
@@ -329,6 +364,10 @@ impl App {
 // -- lifecycle ---------------------------------------------------------------
 
 pub async fn start(app: Arc<App>) {
+    // A restart shouldn't forget an open warm window (or open one that had
+    // already closed).
+    let seeded = app.store.lock().unwrap().last_job_at();
+    *app.last_job_at.lock().unwrap() = seeded;
     check_runtimes(&app).await;
     run_cleanup(&app).await;
     adopt_orphans(&app).await;
@@ -428,23 +467,32 @@ async fn burst_poller(app: Arc<App>) {
     }
 }
 
-/// Sample per-runner CPU/memory every 15s while runners are live; keep the
-/// live values for the dashboard and the per-runner peak for the job journal.
+/// Sample per-runner CPU/memory: every 15s while a job is running (the
+/// per-job peak feeds the journal), once a minute while runners only listen,
+/// and not at all when there are none. Keeps the live values for the
+/// dashboard and the per-runner peak for the job journal.
 async fn stats_sampler(app: Arc<App>) {
+    let mut tick = 0u32;
     loop {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        let by_kind: std::collections::HashMap<crate::config::RuntimeKind, Vec<String>> = {
+        tick += 1;
+        let (by_kind, any_busy) = {
             let runners = app.runners.lock().unwrap();
             let mut m: std::collections::HashMap<_, Vec<String>> = std::collections::HashMap::new();
+            let mut busy = false;
             for (name, info) in runners.iter() {
                 if info.state.live() {
                     m.entry(info.repo_cfg.runtime)
                         .or_default()
                         .push(name.clone());
+                    busy |= info.state == RunnerState::Busy;
                 }
             }
-            m
+            (m, busy)
         };
+        if by_kind.is_empty() || (!any_busy && !tick.is_multiple_of(4)) {
+            continue;
+        }
         let mut changed = false;
         for (kind, names) in by_kind {
             let samples = kind.stats(&names).await;
@@ -591,7 +639,7 @@ async fn top_up(app: &Arc<App>, repo_cfg: &RepoConfig) {
     {
         return;
     }
-    while app.live_count(Some(&repo_cfg.repo)) < repo_cfg.reserved
+    while app.live_count(Some(&repo_cfg.repo)) < app.floor(repo_cfg)
         && app.live_count(None) < app.config.max_total_runners
     {
         if !spawn_runner(app, repo_cfg).await {
@@ -942,6 +990,7 @@ async fn watch_exit(
         }),
     );
     if ran_job {
+        app.touch_job(&repo_cfg.repo);
         app.log(
             "info",
             "reap",
@@ -1012,6 +1061,7 @@ async fn watch_logs(
             }
         }
         if became_busy {
+            app.touch_job(&app.runners.lock().unwrap()[&name].repo_cfg.repo.clone());
             app.update_caffeinate();
             app.emit(
                 "job_started",
@@ -1130,6 +1180,46 @@ async fn enrich_job(app: Arc<App>, name: String) {
     }
 }
 
+/// Idle listeners to scale down: per repo, the oldest listeners above the
+/// current floor that have idled for longer than the repo's warm window.
+/// Younger ones are left alone even above the floor — a burst-spawned
+/// runner needs its grace to pick up the queued job it was started for.
+fn decay_candidates(
+    runners: &HashMap<String, RunnerInfo>,
+    floors: &[(RepoConfig, u32)],
+    ts: f64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (rc, floor) in floors {
+        let live = runners
+            .values()
+            .filter(|r| r.state.live() && r.repo_cfg.repo == rc.repo)
+            .count() as u32;
+        if live <= *floor {
+            continue;
+        }
+        let decay_after = rc.warm_for_min as f64 * 60.0;
+        let mut idle_old: Vec<(&String, f64)> = runners
+            .iter()
+            .filter(|(_, r)| {
+                r.state == RunnerState::Listening
+                    && !r.decaying
+                    && r.repo_cfg.repo == rc.repo
+                    && ts - r.created_at > decay_after
+            })
+            .map(|(n, r)| (n, r.created_at))
+            .collect();
+        idle_old.sort_by(|a, b| a.1.total_cmp(&b.1));
+        out.extend(
+            idle_old
+                .into_iter()
+                .take((live - floor) as usize)
+                .map(|(n, _)| n.clone()),
+        );
+    }
+    out
+}
+
 /// Local timers: wedged-job kill + daily runner-release staleness note.
 async fn watchdog(app: Arc<App>) {
     let mut last_release_check = 0f64;
@@ -1209,35 +1299,23 @@ async fn watchdog(app: Arc<App>) {
             );
             kind.kill(&container_id).await;
         }
-        // Idle burst runners beyond the reserved floor decay after a while.
-        let decay_after = app.config.idle_decay_min as f64 * 60.0;
+        // Idle listeners above the floor decay once they've idled for the
+        // warm window. The floor itself drops when the window closes, so
+        // warm listeners go with it; a freshly burst-spawned runner keeps
+        // its grace to pick up the queued job it was started for.
         let mut to_decay: Vec<(String, crate::config::RuntimeKind, String)> = Vec::new();
         {
+            let floors: Vec<(RepoConfig, u32)> = app
+                .config
+                .repos
+                .iter()
+                .map(|rc| (rc.clone(), app.floor(rc)))
+                .collect();
             let mut runners = app.runners.lock().unwrap();
-            for rc in &app.config.repos {
-                let live = runners
-                    .values()
-                    .filter(|r| r.state.live() && r.repo_cfg.repo == rc.repo)
-                    .count() as u32;
-                if live <= rc.reserved {
-                    continue;
-                }
-                let mut idle_old: Vec<(String, f64)> = runners
-                    .iter()
-                    .filter(|(_, r)| {
-                        r.state == RunnerState::Listening
-                            && !r.decaying
-                            && r.repo_cfg.repo == rc.repo
-                            && ts - r.created_at > decay_after
-                    })
-                    .map(|(n, r)| (n.clone(), r.created_at))
-                    .collect();
-                idle_old.sort_by(|a, b| a.1.total_cmp(&b.1));
-                for (name, _) in idle_old.into_iter().take((live - rc.reserved) as usize) {
-                    if let Some(info) = runners.get_mut(&name) {
-                        info.decaying = true;
-                        to_decay.push((name, info.repo_cfg.runtime, info.container_id.clone()));
-                    }
+            for name in decay_candidates(&runners, &floors, ts) {
+                if let Some(info) = runners.get_mut(&name) {
+                    info.decaying = true;
+                    to_decay.push((name, info.repo_cfg.runtime, info.container_id.clone()));
                 }
             }
         }
@@ -1245,7 +1323,7 @@ async fn watchdog(app: Arc<App>) {
             app.log(
                 "info",
                 "decay",
-                &format!("{name} idle beyond reserved; scaling down"),
+                &format!("{name} idle beyond the floor; scaling down"),
             );
             app.emit("decay", json!({"runner": name}));
             kind.kill(&container_id).await;

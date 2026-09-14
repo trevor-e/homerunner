@@ -3,10 +3,11 @@
 **Use your beefy dev computers to run fast, agent-friendly GitHub Actions
 without burning hosted-runner minutes.**
 
-Homerunner keeps a warm pool of ephemeral self-hosted runners for your private
-repos. Jobs and checks still behave like normal GitHub Actions, but they run on
-hardware you already own, with local caches, searchable logs, and debuggable
-workspaces. Your personal projects keep running even after your GitHub-hosted
+Homerunner runs ephemeral self-hosted runners for your private repos, spawned
+per job and kept warm only for a while after each one, so an idle machine runs
+no containers at all. Jobs and checks still behave like normal GitHub Actions,
+but they run on hardware you already own, with local caches, searchable logs,
+and debuggable workspaces. Your personal projects keep running even after your GitHub-hosted
 runner quota is gone.
 
 Avoiding quota is the immediate win. The second is a much tighter optimization
@@ -18,8 +19,12 @@ a minute.
 
 - **Keep CI running.** Jobs use your machines instead of consuming
   GitHub-hosted runner minutes—especially useful for personal projects.
-- **Fast feedback.** Warm runners avoid cold starts, queued jobs burst across
-  available capacity, and isolated Docker layer caches speed up repeat builds.
+- **Fast feedback.** Runners stay warm after a job so follow-up pushes skip
+  the cold start, queued jobs burst across available capacity, and isolated
+  Docker layer caches speed up repeat builds.
+- **Cheap to leave on.** Nothing runs between pushes, and the supervisor is a
+  small background-priority process, so it can share a machine that is really
+  for something else.
 - **Optimization you can see.** The dashboard tracks duration, pass rate,
   memory, OOMs, and regressions across runs. Global search makes retained logs
   easy to explore.
@@ -138,11 +143,19 @@ metadata, event, cache, and service-log retention are all bounded in config.
 
 ## Notes
 
-- Per repo, `reserved` warm runners stay listening (0 = fully on-demand) and
-  queued jobs burst the pool up to `max`. Warm pickups are push-latency; burst
-  and on-demand pickups add up to `poll_interval_s` (default 30s). Idle burst
-  runners decay after `idle_decay_min`. If `max == reserved` everywhere,
+- **Idle cost is zero by default.** A queued job is picked up by the
+  supervisor's poll (every `poll_interval_s`, default 30s) and gets a fresh
+  runner. Once a job has run, `warm` listeners (default 1) stay up for
+  `warm_for_min` (default 30) so the follow-up pushes get push-latency
+  pickups, then decay and the repo is back to no containers. `reserved`
+  listeners (default 0) stay up 24/7 instead, for repos where the 30s
+  on-demand latency matters more than an idle runner's RAM. Queued jobs
+  burst the pool up to `max` either way; if `max == reserved` everywhere,
   nothing ever polls.
+- The supervisor itself is a small Rust process that mostly sleeps, and
+  `install` registers it as a launchd *Background* process so it yields
+  CPU/IO to whatever else the machine does. What a job costs is up to the
+  job; `caffeinate` only holds the Mac awake while one is running.
 - Add a `concurrency` block with `cancel-in-progress` to your workflows, or
   superseded pushes hold runners.
 - Rebuild the image when `actions/runner` releases move on — GitHub rejects

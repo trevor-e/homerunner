@@ -72,9 +72,13 @@ your preferred service manager; `homerunner install` is launchd-only. To build
 from source instead, install Rust and run `cargo install --path .`.
 
 The Dockerfile is embedded in the binary, so `init` on a fresh machine needs
-nothing but Docker (or apple/container) and `gh`. `init` picks defaults by
-arch — `apple-container`/arm64 labels on Apple Silicon, `docker`/x64
-otherwise — and leaves an existing config alone.
+nothing but Docker (or apple/container) and `gh`. On a Mac, prefer
+[OrbStack](https://orbstack.dev) to Docker Desktop for the `docker` runtime:
+Docker Desktop's idle overhead is paid whether or not any container is
+running, which defeats an always-on supervisor whose whole point is to cost
+nothing between pushes. (OrbStack is free for personal use, licensed for commercial use.)
+`init` picks defaults by arch — `apple-container`/arm64 labels on Apple
+Silicon, `docker`/x64 otherwise — and leaves an existing config alone.
 
 The runner image includes configurable Python and Node versions in the Actions
 tool cache, so `actions/setup-python` and `actions/setup-node` can select them

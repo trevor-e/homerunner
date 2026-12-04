@@ -126,7 +126,20 @@ def main():
         except Exception as e:  # a job-completed hook must never fail the job
             print(f"homerunner-build-cache: not saved ({e})")
         return 0
-    restore(sys.argv[1:] or ["."])
+    try:
+        restore(sys.argv[1:] or ["."])
+    except Exception as e:
+        # An unusable cache must not fail the job: build in-tree, and record nothing,
+        # since the cache won't hold this job's build.
+        print(f"homerunner-build-cache: cache unusable ({e}); building from scratch")
+        try:
+            os.remove(PENDING)
+        except OSError:
+            pass
+        for d in sys.argv[1:] or ["."]:
+            target = os.path.join(d, "target")
+            if os.path.islink(target):
+                os.remove(target)
     return 0
 
 

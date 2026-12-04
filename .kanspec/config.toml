@@ -47,3 +47,10 @@ landcheck = false         # the Stop hook. Opt-in; v0.2.
 spec_budget_tokens = 2000   # spec rules `prime` injects, in tokens; 0 = no budget.
                                  # Matched specs show in rank order until it is spent;
                                  # the rest are named. `rules --full` lifts it.
+
+[hub]
+url          = "https://telkins.com/api/tickets"  # the board's ticket API; empty = off
+project      = "homerunner"                       # this repo's app on the board
+token_env    = "KANSPEC_HUB_TOKEN"                # checked first
+token_file   = "~/.telkins-tickets-token"         # read when the variable is unset
+timeout_secs = 5                                  # per request

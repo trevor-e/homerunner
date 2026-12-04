@@ -158,8 +158,8 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   concurrency slot. Containers and networks are still cleared between jobs.
   Only enable it where jobs are allowed to reuse one another's build layers.
 - Cargo's downloads (registry, git dependencies, the RustSec database for
-  `cargo audit`) live in `~/.cache/cargo` on the shared cache volume, linked
-  from `CARGO_HOME`. Cargo's own file locks span the containers, and its
+  `cargo audit`) live in `~/.cache/cargo` on the shared cache volume,
+  bind-mounted into `CARGO_HOME`. Cargo's own file locks span the containers, and its
   automatic gc drops downloads unused for one to three months.
 - With `docker_layer_cache`, each slot also has a build cache in its volume,
   `$HOMERUNNER_BUILD_CACHE`. After checkout, `homerunner-build-cache DIR...`

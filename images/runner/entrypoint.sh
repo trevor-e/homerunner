@@ -39,9 +39,11 @@ chown runner:runner /home/runner/.cache \
   /home/runner/.local /home/runner/.local/share /home/runner/.local/share/pnpm \
   /home/runner/.local/share/pnpm/store 2>/dev/null || true
 
-# Cargo's shared download cache (Dockerfile): the targets of CARGO_HOME's links.
+# Cargo's shared download cache (Dockerfile): bind mounts, so paths stay canonical.
 install -d -o runner -g runner /home/runner/.cache/cargo \
   /home/runner/.cache/cargo/registry /home/runner/.cache/cargo/git
+mount --bind /home/runner/.cache/cargo/registry /home/runner/.cargo/registry
+mount --bind /home/runner/.cache/cargo/git /home/runner/.cargo/git
 
 # The slot's build cache: a directory in its persistent Docker volume, bind-mounted
 # where jobs can write it, for `homerunner-build-cache`. Wiped once it outgrows

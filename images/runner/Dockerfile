@@ -169,18 +169,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends libde265-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Cargo's downloads (registry, git checkouts) are shared by every runner through
-# ~/.cache/cargo, a shared volume: links from CARGO_HOME, so its baked bin/ stays
-# the image's. Cargo's lock files and its cache tracker are linked too, so its
-# cross-process locking spans containers and its automatic gc (unused downloads go
-# after 1-3 months) bounds the shared copy. cargo-audit keeps the RustSec database
-# there as well (it locks advisory-db.lock beside it). The entrypoint creates the
-# directories.
-RUN for entry in registry git .package-cache .package-cache-mutate .global-cache; do \
-      rm -rf "/home/runner/.cargo/$entry"; \
+# ~/.cache/cargo, a shared volume, so its baked bin/ stays the image's. The
+# entrypoint bind-mounts the directories (a symlink would change the paths
+# proc macros like askama resolve templates against); cargo's lock files and
+# cache tracker are links, so its cross-process locking spans containers and its
+# automatic gc (unused downloads go after 1-3 months) bounds the shared copy.
+# cargo-audit keeps the RustSec database there as well (it locks
+# advisory-db.lock beside it).
+RUN for entry in .package-cache .package-cache-mutate .global-cache; do \
+      rm -f "/home/runner/.cargo/$entry"; \
       ln -s "/home/runner/.cache/cargo/$entry" "/home/runner/.cargo/$entry"; \
       chown -h runner:runner "/home/runner/.cargo/$entry"; \
     done; \
-    rm -rf /home/runner/.cargo/advisory-db /home/runner/.cargo/advisory-db.lock; \
+    rm -rf /home/runner/.cargo/registry /home/runner/.cargo/git \
+      /home/runner/.cargo/advisory-db /home/runner/.cargo/advisory-db.lock; \
+    install -d -o runner -g runner /home/runner/.cargo/registry /home/runner/.cargo/git; \
     printf '[database]\npath = "/home/runner/.cache/cargo/advisory-db"\nfetch = true\nstale = false\n' > /home/runner/.cargo/audit.toml; \
     chown runner:runner /home/runner/.cargo/audit.toml
 

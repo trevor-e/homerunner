@@ -43,6 +43,8 @@ fn app(repos: Vec<RepoConfig>, max_total_runners: u32) -> Arc<App> {
         auth_source: "env:HOMERUNNER_TEST_TOKEN".into(),
         python_version: "3.13".into(),
         node_version: "24".into(),
+        rust_toolchains: vec!["stable".into()],
+        cargo_tools: vec![],
         repos,
         monitors: vec![],
     };

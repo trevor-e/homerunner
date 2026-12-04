@@ -709,6 +709,8 @@ mod tests {
             auth_source: "env:TEST_TOKEN".into(),
             python_version: "3.13".into(),
             node_version: "24".into(),
+            rust_toolchains: vec!["stable".into()],
+            cargo_tools: vec![],
             monitors: vec![],
             repos: vec![RepoConfig {
                 repo: "owner/repo".into(),

@@ -56,6 +56,7 @@ pub struct SpawnSpec<'a> {
     pub registry_mirror: Option<&'a str>,
     pub docker_cache_volume: Option<&'a str>,
     pub docker_cache_slot: Option<u32>,
+    pub build_cache_max_gb: u64,
 }
 
 async fn run(argv: &[&str]) -> Result<String> {
@@ -173,6 +174,12 @@ impl RuntimeKind {
         }
         if let Some(slot) = spec.docker_cache_slot {
             argv.extend(["--label".into(), format!("{CACHE_SLOT_LABEL}={slot}")]);
+            // The entrypoint keeps a build cache (HOMERUNNER_BUILD_CACHE) in the slot's volume.
+            argv.extend(["-e".into(), format!("HOMERUNNER_CACHE_SLOT={slot}")]);
+            argv.extend([
+                "-e".into(),
+                format!("HOMERUNNER_BUILD_CACHE_MAX_GB={}", spec.build_cache_max_gb),
+            ]);
         }
         argv.extend(["-e".into(), jit]);
         if let Some(mirror) = spec.registry_mirror {

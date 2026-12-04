@@ -39,6 +39,27 @@ chown runner:runner /home/runner/.cache \
   /home/runner/.local /home/runner/.local/share /home/runner/.local/share/pnpm \
   /home/runner/.local/share/pnpm/store 2>/dev/null || true
 
+# Cargo's shared download cache (Dockerfile): the targets of CARGO_HOME's links.
+install -d -o runner -g runner /home/runner/.cache/cargo \
+  /home/runner/.cache/cargo/registry /home/runner/.cache/cargo/git
+
+# The slot's build cache: a directory in its persistent Docker volume, bind-mounted
+# where jobs can write it, for `homerunner-build-cache`. Wiped once it outgrows
+# HOMERUNNER_BUILD_CACHE_MAX_GB; the volume itself goes after
+# docker_cache_max_age_days unused.
+if [ -n "${HOMERUNNER_CACHE_SLOT:-}" ] && mountpoint -q /var/lib/docker; then
+  build=/var/lib/docker/homerunner-build
+  max_kb=$(( ${HOMERUNNER_BUILD_CACHE_MAX_GB:-25} * 1024 * 1024 ))
+  if [ -d "$build" ] && [ "$(du -sxk "$build" | cut -f1)" -gt "$max_kb" ]; then
+    echo "build cache over ${HOMERUNNER_BUILD_CACHE_MAX_GB:-25} GiB; starting it over" >&2
+    rm -rf "$build"
+  fi
+  install -d -o runner -g runner "$build" /home/runner/.build-cache
+  mount --bind "$build" /home/runner/.build-cache
+  export HOMERUNNER_BUILD_CACHE=/home/runner/.build-cache
+  export ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/opt/homerunner/job-completed.sh
+fi
+
 if [ -z "${HOMERUNNER_JIT_CONFIG:-}" ]; then
   echo "HOMERUNNER_JIT_CONFIG not set" >&2
   exit 64

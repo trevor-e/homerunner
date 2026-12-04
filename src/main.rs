@@ -418,12 +418,20 @@ fn build_image(image: &str, runtime: config::RuntimeKind, cfg: &config::Config) 
         dir.join("entrypoint.sh"),
         include_str!("../images/runner/entrypoint.sh"),
     )?;
+    std::fs::write(
+        dir.join("build-cache.py"),
+        include_str!("../images/runner/build-cache.py"),
+    )?;
+    std::fs::write(
+        dir.join("job-completed.sh"),
+        include_str!("../images/runner/job-completed.sh"),
+    )?;
     println!("building {image} via `{builder} build` (first build downloads the base image; takes a few minutes)");
     let status = StdCommand::new(builder)
         .args([
             "build",
             "--build-arg",
-            &format!("PYTHON_VERSION={}", cfg.python_version),
+            &format!("PYTHON_VERSIONS={}", cfg.python_versions.join(" ")),
             "--build-arg",
             &format!("NODE_VERSION={}", cfg.node_version),
             "--build-arg",

@@ -98,6 +98,23 @@ python = "3.13.1"
 node = "24.14.0"
 ```
 
+Rust is baked in as on `ubuntu-latest`: rustup on `PATH` with the `stable`
+toolchain by default. `rust` lists toolchains to preinstall (the first is the
+default), so a repo whose `rust-toolchain.toml` pins one skips the download;
+rustup still installs any other on first use. `cargo_tools` lists `cargo
+install --locked` arguments, one tool each, built into the image; cargo
+records them, so a job running the same `cargo install` finds the tool
+already installed:
+
+```toml
+[toolchains]
+rust = ["1.97.1", "1.97.0"]
+cargo_tools = [
+  "cargo-nextest --version 0.9.151",
+  "sqlx-cli --version 0.9.0 --no-default-features --features postgres,rustls",
+]
+```
+
 The image also includes common `ubuntu-latest` utilities and native build
 prerequisites such as GitHub CLI, Git LFS, SSH, rsync, CMake, Ninja,
 `pkg-config`, OpenSSL headers, and compression tools.

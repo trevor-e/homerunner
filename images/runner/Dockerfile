@@ -119,6 +119,51 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -p /home/runner/.cache /home/runner/.local/share/pnpm/store \
     && chown -R runner:runner /home/runner/.cache /home/runner/.local
 
+# Rust, as on ubuntu-latest: rustup on PATH with a default toolchain, so jobs
+# skip a per-job rustup download. RUST_TOOLCHAINS is space-separated and the
+# first is the default; a repo whose rust-toolchain.toml pins one of them uses it
+# as-is, and rustup still installs any other on first use. Like the tool cache,
+# it lives in the image, not a shared volume, so concurrent jobs cannot race.
+ARG RUST_TOOLCHAINS=stable
+ENV RUSTUP_HOME=/home/runner/.rustup \
+    CARGO_HOME=/home/runner/.cargo \
+    PATH=/home/runner/.cargo/bin:$PATH
+USER runner
+RUN set -eux; \
+    set -- ${RUST_TOOLCHAINS}; \
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$1" \
+          --component clippy --component rustfmt; \
+    for toolchain in "$@"; do \
+      rustup toolchain install "$toolchain" --profile minimal \
+        --component clippy --component rustfmt; \
+    done; \
+    rustup show
+
+# Cargo tools CI installs, prebuilt: CARGO_TOOLS is `;`-separated
+# `cargo install --locked` arguments. Cargo records each install, so a job
+# running the same `cargo install` finds it already installed and moves on.
+# The second pass, after dropping the build's registry, is a no-op that keeps
+# just these crates' index entries, so that check needs no network (~5s each).
+ARG CARGO_TOOLS=
+RUN set -eux; \
+    install_tools() { \
+      printf '%s\n' "${CARGO_TOOLS}" | tr ';' '\n' | while read -r tool; do \
+        [ -n "$tool" ] || continue; \
+        CARGO_TARGET_DIR=/tmp/cargo-tools cargo install --locked $tool; \
+      done; \
+    }; \
+    install_tools; \
+    rm -rf /tmp/cargo-tools "${CARGO_HOME}/registry" "${CARGO_HOME}/git"; \
+    install_tools
+USER root
+
+# libheif's HEVC decoder (adulting, rust-foundation) builds only when libde265 is
+# there; their CI apt-installs it otherwise, an apt-get update per job that took
+# 19-204s on this network. Last, so adding it leaves the Rust layers cached.
+RUN apt-get update && apt-get install -y --no-install-recommends libde265-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # The inner dockerd cannot nest overlayfs on the container's own overlay FS.
 VOLUME /var/lib/docker
 

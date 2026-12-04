@@ -23,6 +23,8 @@ source = "gh"                  # `gh auth token` | "env:HOMERUNNER_PAT" | "file:
 [toolchains]
 python = "3.13.1"              # baked into the actions/setup-python tool cache
 node = "24.14.0"               # baked into the actions/setup-node tool cache
+rust = ["stable"]              # rustup toolchains baked in; the first is the default
+cargo_tools = []               # `cargo install --locked` args baked in, e.g. "cargo-nextest --version 0.9.151"
 
 [defaults]
 runtime = "docker"             # "docker" | "apple-container" (requires Apple Silicon)

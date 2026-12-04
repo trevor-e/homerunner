@@ -182,8 +182,7 @@ async fn main() -> Result<()> {
                 .first()
                 .map(|rc| rc.runtime)
                 .unwrap_or(config::RuntimeKind::Docker),
-            &cfg.python_version,
-            &cfg.node_version,
+            &cfg,
         ),
         Cmd::Gc { dry_run, json } => {
             let store = if dry_run {
@@ -404,12 +403,7 @@ fn image_exists(image: &str, runtime: config::RuntimeKind) -> bool {
 /// binary, so a fresh machine needs nothing but this executable and a
 /// container runtime. The builder CLI follows the runtime: `docker build`
 /// or apple/container's `container build`.
-fn build_image(
-    image: &str,
-    runtime: config::RuntimeKind,
-    python_version: &str,
-    node_version: &str,
-) -> Result<()> {
+fn build_image(image: &str, runtime: config::RuntimeKind, cfg: &config::Config) -> Result<()> {
     let builder = match runtime {
         config::RuntimeKind::Docker => "docker",
         config::RuntimeKind::AppleContainer => "container",
@@ -429,9 +423,13 @@ fn build_image(
         .args([
             "build",
             "--build-arg",
-            &format!("PYTHON_VERSION={python_version}"),
+            &format!("PYTHON_VERSION={}", cfg.python_version),
             "--build-arg",
-            &format!("NODE_VERSION={node_version}"),
+            &format!("NODE_VERSION={}", cfg.node_version),
+            "--build-arg",
+            &format!("RUST_TOOLCHAINS={}", cfg.rust_toolchains.join(" ")),
+            "--build-arg",
+            &format!("CARGO_TOOLS={}", cfg.cargo_tools.join(";")),
             "-t",
             image,
             ".",
@@ -485,7 +483,7 @@ async fn init(path: &std::path::Path, repos: &[String], rebuild: bool) -> Result
         .map(|rc| rc.runtime)
         .unwrap_or(config::RuntimeKind::Docker);
     if rebuild || !image_exists(&image, runtime) {
-        build_image(&image, runtime, &cfg.python_version, &cfg.node_version)?;
+        build_image(&image, runtime, &cfg)?;
     } else {
         println!("image {image}: already built (--rebuild to force)");
     }

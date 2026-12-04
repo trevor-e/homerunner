@@ -70,6 +70,8 @@ struct AuthSection {
 struct ToolchainsSection {
     python: Option<String>,
     node: Option<String>,
+    rust: Option<Vec<String>>,
+    cargo_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +167,10 @@ pub struct Config {
     pub auth_source: String,
     pub python_version: String,
     pub node_version: String,
+    /// Rust toolchains baked into the image; the first is rustup's default.
+    pub rust_toolchains: Vec<String>,
+    /// `cargo install --locked` arguments, one tool each, baked into the image.
+    pub cargo_tools: Vec<String>,
     pub repos: Vec<RepoConfig>,
     pub monitors: Vec<MonitorConfig>,
 }
@@ -290,6 +296,23 @@ pub fn load(path: &Path) -> Result<Config> {
         }
     }
 
+    let rust_toolchains = raw.toolchains.rust.unwrap_or_else(|| vec!["stable".into()]);
+    if rust_toolchains.is_empty() {
+        bail!("toolchains.rust must name at least one toolchain");
+    }
+    for toolchain in &rust_toolchains {
+        if toolchain.is_empty() || toolchain.contains(char::is_whitespace) {
+            bail!("toolchains.rust: invalid toolchain name {toolchain:?}");
+        }
+    }
+    let cargo_tools = raw.toolchains.cargo_tools.unwrap_or_default();
+    for tool in &cargo_tools {
+        // `;` separates tools in the image's build argument.
+        if tool.trim().is_empty() || tool.contains([';', '\n']) {
+            bail!("toolchains.cargo_tools: invalid entry {tool:?}");
+        }
+    }
+
     let data_dir = expand_tilde(
         raw.supervisor
             .data_dir
@@ -327,6 +350,8 @@ pub fn load(path: &Path) -> Result<Config> {
         auth_source: raw.auth.source.unwrap_or_else(|| "gh".into()),
         python_version: raw.toolchains.python.unwrap_or_else(|| "3.13.1".into()),
         node_version: raw.toolchains.node.unwrap_or_else(|| "24.14.0".into()),
+        rust_toolchains,
+        cargo_tools,
         repos,
         monitors: raw.monitors,
     })
@@ -377,6 +402,8 @@ source = "env:TEST_TOKEN"
 [toolchains]
 python = "3.12"
 node = "22"
+rust = ["1.97.1", "1.97.0"]
+cargo_tools = ["cargo-nextest --version 0.9.151", "sqlx-cli --no-default-features --features postgres"]
 
 [defaults]
 runtime = "apple-container"
@@ -421,6 +448,14 @@ image = "runner:custom"
         assert_eq!(config.auth_source, "env:TEST_TOKEN");
         assert_eq!(config.python_version, "3.12");
         assert_eq!(config.node_version, "22");
+        assert_eq!(config.rust_toolchains, ["1.97.1", "1.97.0"]);
+        assert_eq!(
+            config.cargo_tools,
+            [
+                "cargo-nextest --version 0.9.151",
+                "sqlx-cli --no-default-features --features postgres"
+            ]
+        );
         assert!(data_dir.is_dir());
 
         let first = &config.repos[0];
@@ -469,6 +504,8 @@ image = "runner:custom"
         assert_eq!(config.service_log_max_bytes, 10 * 1024 * 1024);
         assert_eq!(config.service_log_backups, 3);
         assert_eq!(config.docker_cache_max_age_days, 30);
+        assert_eq!(config.rust_toolchains, ["stable"]);
+        assert!(config.cargo_tools.is_empty());
         assert_eq!(config.repos[0].labels, ["self-hosted", "linux", "x64"]);
         assert_eq!(config.repos[0].reserved, 0);
         assert_eq!(config.repos[0].warm, 1);
@@ -510,6 +547,19 @@ image = "runner:custom"
             .unwrap_err()
             .to_string()
             .contains("max (2) must be >= reserved (3)"));
+    }
+
+    #[test]
+    fn rejects_cargo_tool_with_separator() {
+        let dir = TempDir::new("config-cargo-tools");
+        let path = write_config(
+            &dir,
+            "[toolchains]\ncargo_tools = [\"cargo-nextest; cargo-audit\"]\n[[repos]]\nrepo = \"owner/project\"\n",
+        );
+        assert!(load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("toolchains.cargo_tools: invalid entry"));
     }
 
     #[test]

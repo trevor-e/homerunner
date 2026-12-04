@@ -395,6 +395,8 @@ mod tests {
                 auth_source: "env:HOMERUNNER_TEST_TOKEN".into(),
                 python_version: "3.13".into(),
                 node_version: "24".into(),
+                rust_toolchains: vec!["stable".into()],
+                cargo_tools: vec![],
                 repos: vec![repo()],
                 monitors: vec![],
             },

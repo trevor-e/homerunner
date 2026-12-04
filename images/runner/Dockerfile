@@ -158,6 +158,12 @@ RUN set -eux; \
     install_tools
 USER root
 
+# libheif's HEVC decoder (adulting, rust-foundation) builds only when libde265 is
+# there; their CI apt-installs it otherwise, an apt-get update per job that took
+# 19-204s on this network. Last, so adding it leaves the Rust layers cached.
+RUN apt-get update && apt-get install -y --no-install-recommends libde265-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # The inner dockerd cannot nest overlayfs on the container's own overlay FS.
 VOLUME /var/lib/docker
 

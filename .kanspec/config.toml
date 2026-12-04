@@ -53,4 +53,4 @@ url          = "https://telkins.com/api/tickets"  # the board's ticket API; empt
 project      = "homerunner"                       # this repo's app on the board
 token_env    = "KANSPEC_HUB_TOKEN"                # checked first
 token_file   = "~/.telkins-tickets-token"         # read when the variable is unset
-timeout_secs = 5                                  # per request
+timeout_secs = 15                                 # per request

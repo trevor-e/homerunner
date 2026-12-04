@@ -1,1 +1,3 @@
 .kanspec/proposals/**/comments.jsonl merge=union
+/KANSPEC-FEATURES.md merge=kanspec
+/KANSPEC-ARCHITECTURE.md merge=kanspec

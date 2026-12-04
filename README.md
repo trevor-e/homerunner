@@ -94,9 +94,12 @@ build-image` to rebuild:
 
 ```toml
 [toolchains]
-python = "3.13.1"
+python = "3.13.1"   # or a list: ["3.13.1", "3.14.10"]
 node = "24.14.0"
 ```
+
+Each Python version is also linked as `python3.X` on `PATH`, where uv finds it
+before downloading its own.
 
 Rust is baked in as on `ubuntu-latest`: rustup on `PATH` with the `stable`
 toolchain by default. `rust` lists toolchains to preinstall (the first is the
@@ -154,6 +157,24 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
 - `docker_layer_cache = true` keeps build layers in an isolated volume per repo
   concurrency slot. Containers and networks are still cleared between jobs.
   Only enable it where jobs are allowed to reuse one another's build layers.
+- Cargo's downloads (registry, git dependencies, the RustSec database for
+  `cargo audit`) live in `~/.cache/cargo` on the shared cache volume,
+  bind-mounted into `CARGO_HOME`. Cargo's own file locks span the containers, and its
+  automatic gc drops downloads unused for one to three months.
+- With `docker_layer_cache`, each slot also has a build cache in its volume,
+  `$HOMERUNNER_BUILD_CACHE`. After checkout, `homerunner-build-cache DIR...`
+  links each `DIR/target` into it and gives every tracked file whose content
+  is unchanged since the slot's previous job that job's mtime, so cargo
+  rebuilds only what changed, as after a `git checkout` on a laptop. A
+  job-completed hook records the mtimes; a job that dies first leaves none,
+  and the next one rebuilds the workspace. The cache starts over once it is
+  bigger than `build_cache_max_gb` (default 25) and goes with the volume
+  after `docker_cache_max_age_days` unused. Off homerunner the command is
+  missing, so guard it:
+
+  ```yaml
+  - run: if command -v homerunner-build-cache >/dev/null; then homerunner-build-cache backend; fi
+  ```
 
 Cleanup runs at startup, after completed jobs, and daily. Log, workspace,
 metadata, event, cache, and service-log retention are all bounded in config.

@@ -694,6 +694,7 @@ async fn spawn_runner(app: &Arc<App>, repo_cfg: &RepoConfig) -> bool {
                 registry_mirror: repo_cfg.registry_mirror.as_deref(),
                 docker_cache_volume: docker_cache_volume.as_deref(),
                 docker_cache_slot,
+                build_cache_max_gb: app.config.build_cache_max_gb,
             })
             .await?;
         anyhow::Ok((gh_id, container_id))

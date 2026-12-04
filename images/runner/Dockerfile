@@ -14,9 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep setup-python fast without a shared writable tool cache. Resolve the
-# publisher's current artifact for the configured version and verify it using
-# the checksums from the same release.
-ARG PYTHON_VERSION=3.13.1
+# publisher's current artifact for each configured version (space-separated) and
+# verify it using the checksums from the same release. Each also gets a
+# `python3.X` link on PATH, where uv looks before downloading its own.
+ARG PYTHON_VERSIONS=3.13.1
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
       arm64) python_arch=arm64 ;; \
@@ -29,30 +30,33 @@ RUN set -eux; \
     curl -fsSL --retry 3 \
       https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json \
       -o /tmp/python-versions.json; \
-    download_url="$(jq -r \
-      --arg version "${PYTHON_VERSION}" \
-      --arg arch "${python_arch}" \
-      '.[] | select(.version == $version) | .files[] | select(.platform == "linux" and .platform_version == "24.04" and .arch == $arch) | .download_url' \
-      /tmp/python-versions.json)"; \
-    test -n "${download_url}"; \
-    test "${download_url}" != null; \
-    archive="${download_url##*/}"; \
-    checksum_url="${download_url%/*}/hashes.sha256"; \
-    curl -fL --retry 3 "${download_url}" -o "/tmp/${archive}"; \
-    curl -fsSL --retry 3 "${checksum_url}" -o /tmp/python-hashes.sha256; \
-    python_sha256="$(awk -v archive="${archive}" '$2 == archive { print $1 }' /tmp/python-hashes.sha256)"; \
-    test -n "${python_sha256}"; \
-    echo "${python_sha256}  /tmp/${archive}" | sha256sum --check; \
-    mkdir /tmp/python-toolcache; \
-    tar -xzf "/tmp/${archive}" -C /tmp/python-toolcache; \
-    cd /tmp/python-toolcache; \
-    bash ./setup.sh; \
-    test -f "${AGENT_TOOLSDIRECTORY}/Python/${PYTHON_VERSION}/${python_arch}.complete"; \
-    "${AGENT_TOOLSDIRECTORY}/Python/${PYTHON_VERSION}/${python_arch}/bin/python" \
-      --version; \
+    for PYTHON_VERSION in ${PYTHON_VERSIONS}; do \
+      download_url="$(jq -r \
+        --arg version "${PYTHON_VERSION}" \
+        --arg arch "${python_arch}" \
+        '.[] | select(.version == $version) | .files[] | select(.platform == "linux" and .platform_version == "24.04" and .arch == $arch) | .download_url' \
+        /tmp/python-versions.json)"; \
+      test -n "${download_url}"; \
+      test "${download_url}" != null; \
+      archive="${download_url##*/}"; \
+      checksum_url="${download_url%/*}/hashes.sha256"; \
+      curl -fL --retry 3 "${download_url}" -o "/tmp/${archive}"; \
+      curl -fsSL --retry 3 "${checksum_url}" -o /tmp/python-hashes.sha256; \
+      python_sha256="$(awk -v archive="${archive}" '$2 == archive { print $1 }' /tmp/python-hashes.sha256)"; \
+      test -n "${python_sha256}"; \
+      echo "${python_sha256}  /tmp/${archive}" | sha256sum --check; \
+      mkdir /tmp/python-toolcache; \
+      tar -xzf "/tmp/${archive}" -C /tmp/python-toolcache; \
+      (cd /tmp/python-toolcache && bash ./setup.sh); \
+      test -f "${AGENT_TOOLSDIRECTORY}/Python/${PYTHON_VERSION}/${python_arch}.complete"; \
+      minor="${PYTHON_VERSION%.*}"; \
+      ln -sf "${AGENT_TOOLSDIRECTORY}/Python/${PYTHON_VERSION}/${python_arch}/bin/python${minor}" \
+        "/usr/local/bin/python${minor}"; \
+      "python${minor}" --version; \
+      rm -rf "/tmp/${archive}" /tmp/python-toolcache /tmp/python-hashes.sha256; \
+    done; \
     chown -R runner:runner "${AGENT_TOOLSDIRECTORY}"; \
-    rm -rf "/tmp/${archive}" /tmp/python-toolcache \
-      /tmp/python-versions.json /tmp/python-hashes.sha256
+    rm -f /tmp/python-versions.json
 
 # setup-node uses the same tool-cache convention. Node publishes architecture-
 # specific archives and release checksum lists at stable URLs.
@@ -164,9 +168,31 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libde265-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# Cargo's downloads (registry, git checkouts) are shared by every runner through
+# ~/.cache/cargo, a shared volume, so its baked bin/ stays the image's. The
+# entrypoint bind-mounts the directories (a symlink would change the paths
+# proc macros like askama resolve templates against); cargo's lock files and
+# cache tracker are links, so its cross-process locking spans containers and its
+# automatic gc (unused downloads go after 1-3 months) bounds the shared copy.
+# cargo-audit keeps the RustSec database there as well (it locks
+# advisory-db.lock beside it).
+RUN for entry in .package-cache .package-cache-mutate .global-cache; do \
+      rm -f "/home/runner/.cargo/$entry"; \
+      ln -s "/home/runner/.cache/cargo/$entry" "/home/runner/.cargo/$entry"; \
+      chown -h runner:runner "/home/runner/.cargo/$entry"; \
+    done; \
+    rm -rf /home/runner/.cargo/registry /home/runner/.cargo/git \
+      /home/runner/.cargo/advisory-db /home/runner/.cargo/advisory-db.lock; \
+    install -d -o runner -g runner /home/runner/.cargo/registry /home/runner/.cargo/git; \
+    printf '[database]\npath = "/home/runner/.cache/cargo/advisory-db"\nfetch = true\nstale = false\n' > /home/runner/.cargo/audit.toml; \
+    chown runner:runner /home/runner/.cargo/audit.toml
+
 # The inner dockerd cannot nest overlayfs on the container's own overlay FS.
 VOLUME /var/lib/docker
 
+# `homerunner-build-cache DIR...`: target/ in the slot's build cache (README).
+COPY build-cache.py /usr/local/bin/homerunner-build-cache
+COPY job-completed.sh /opt/homerunner/job-completed.sh
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh /usr/local/bin/homerunner-build-cache /opt/homerunner/job-completed.sh
 ENTRYPOINT ["/entrypoint.sh"]

@@ -59,6 +59,7 @@ struct SupervisorSection {
     service_log_backups: Option<u32>,
     poll_interval_s: Option<u64>,
     docker_cache_max_age_days: Option<u64>,
+    build_cache_max_gb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -68,10 +69,18 @@ struct AuthSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct ToolchainsSection {
-    python: Option<String>,
+    python: Option<OneOrMany>,
     node: Option<String>,
     rust: Option<Vec<String>>,
     cargo_tools: Option<Vec<String>>,
+}
+
+/// `python = "3.13.1"` or `python = ["3.13.1", "3.14.2"]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,8 +173,12 @@ pub struct Config {
     pub poll_interval_s: u64,
     /// Remove unused per-slot Docker caches after this many days (0 = off).
     pub docker_cache_max_age_days: u64,
+    /// A slot's build cache (`HOMERUNNER_BUILD_CACHE`) is wiped at runner start
+    /// once it grows past this many GiB.
+    pub build_cache_max_gb: u64,
     pub auth_source: String,
-    pub python_version: String,
+    /// Python versions baked into the Actions tool cache.
+    pub python_versions: Vec<String>,
     pub node_version: String,
     /// Rust toolchains baked into the image; the first is rustup's default.
     pub rust_toolchains: Vec<String>,
@@ -305,6 +318,19 @@ pub fn load(path: &Path) -> Result<Config> {
             bail!("toolchains.rust: invalid toolchain name {toolchain:?}");
         }
     }
+    let python_versions = match raw.toolchains.python {
+        None => vec!["3.13.1".to_string()],
+        Some(OneOrMany::One(version)) => vec![version],
+        Some(OneOrMany::Many(versions)) => versions,
+    };
+    if python_versions.is_empty() {
+        bail!("toolchains.python must name at least one version");
+    }
+    for version in &python_versions {
+        if !version.chars().all(|c| c.is_ascii_digit() || c == '.') || version.is_empty() {
+            bail!("toolchains.python: invalid version {version:?}");
+        }
+    }
     let cargo_tools = raw.toolchains.cargo_tools.unwrap_or_default();
     for tool in &cargo_tools {
         // `;` separates tools in the image's build argument.
@@ -346,9 +372,10 @@ pub fn load(path: &Path) -> Result<Config> {
         service_log_backups: raw.supervisor.service_log_backups.unwrap_or(3),
         poll_interval_s: raw.supervisor.poll_interval_s.unwrap_or(30),
         docker_cache_max_age_days: raw.supervisor.docker_cache_max_age_days.unwrap_or(30),
+        build_cache_max_gb: raw.supervisor.build_cache_max_gb.unwrap_or(25),
         data_dir,
         auth_source: raw.auth.source.unwrap_or_else(|| "gh".into()),
-        python_version: raw.toolchains.python.unwrap_or_else(|| "3.13.1".into()),
+        python_versions,
         node_version: raw.toolchains.node.unwrap_or_else(|| "24.14.0".into()),
         rust_toolchains,
         cargo_tools,
@@ -446,7 +473,7 @@ image = "runner:custom"
         assert_eq!(config.poll_interval_s, 12);
         assert_eq!(config.docker_cache_max_age_days, 30);
         assert_eq!(config.auth_source, "env:TEST_TOKEN");
-        assert_eq!(config.python_version, "3.12");
+        assert_eq!(config.python_versions, ["3.12"]);
         assert_eq!(config.node_version, "22");
         assert_eq!(config.rust_toolchains, ["1.97.1", "1.97.0"]);
         assert_eq!(
@@ -550,6 +577,17 @@ image = "runner:custom"
     }
 
     #[test]
+    fn python_takes_one_version_or_a_list() {
+        let dir = TempDir::new("config-python-list");
+        let path = write_config(
+            &dir,
+            "[toolchains]\npython = [\"3.13.1\", \"3.14.10\"]\n[[repos]]\nrepo = \"owner/project\"\n",
+        );
+        let config = load(&path).unwrap();
+        assert_eq!(config.python_versions, ["3.13.1", "3.14.10"]);
+    }
+
+    #[test]
     fn rejects_cargo_tool_with_separator() {
         let dir = TempDir::new("config-cargo-tools");
         let path = write_config(
@@ -629,6 +667,7 @@ retain_workspace = true
         let config = load(&docker).unwrap();
         assert!(config.repos[0].docker_layer_cache);
         assert_eq!(config.docker_cache_max_age_days, 14);
+        assert_eq!(config.build_cache_max_gb, 25);
 
         let apple = write_config(
             &dir,

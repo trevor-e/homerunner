@@ -93,6 +93,16 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     && usermod -aG docker runner \
     && rm -rf /var/lib/apt/lists/*
 
+# ubuntu-latest parity for CI scripts: `nc` (port checks) and the PostgreSQL client
+# (psql, pg_dump). From PGDG because noble's client is 16, and pg_dump refuses a
+# newer server; the newest client handles every older one.
+RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/postgresql.asc \
+    && echo "deb [signed-by=/etc/apt/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+       > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      netcat-openbsd postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
 # Playwright chromium system deps baked in so `playwright install --with-deps`
 # has nothing left to apt-install (sudo covers stragglers).
 RUN apt-get update && apt-get install -y --no-install-recommends \

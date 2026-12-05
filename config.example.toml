@@ -17,6 +17,7 @@ service_log_max_mb = 10        # current launchd log file plus bounded backups
 service_log_backups = 3
 docker_cache_max_age_days = 30 # prune unused per-slot Docker caches; 0 disables age pruning
 build_cache_max_gb = 25        # a slot's build cache (homerunner-build-cache) starts over past this
+min_available_memory_gb = 0    # hold new runners while host MemAvailable is below this (0 = off)
 
 [auth]
 source = "gh"                  # `gh auth token` | "env:HOMERUNNER_PAT" | "file:~/.homerunner-pat"
@@ -39,6 +40,8 @@ job_timeout_min = 120          # kill + respawn a wedged busy runner
 caffeinate = true              # keep the Mac awake while a job is running
 # registry_mirror = "http://host.docker.internal:5001"
 docker_layer_cache = false     # opt in: persistent /var/lib/docker, isolated per repo + slot
+# cpus = 8                     # docker --cpus per runner container (job + its services); unset = no cap
+# memory_gb = 16                # docker --memory per runner container, GiB; unset = no cap
 
 [[repos]]
 repo = "trevor-e/adulting"     # busy repo: two listeners for an hour after each job

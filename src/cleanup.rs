@@ -729,6 +729,7 @@ mod tests {
                 docker_layer_cache: false,
                 cpus: None,
                 memory_gb: None,
+                gpu: false,
             }],
         }
     }

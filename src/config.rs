@@ -35,6 +35,7 @@ struct RepoDefaults {
     docker_layer_cache: Option<bool>,
     cpus: Option<f64>,
     memory_gb: Option<u64>,
+    gpu: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,6 +149,10 @@ pub struct RepoConfig {
     pub cpus: Option<f64>,
     /// Docker `--memory` for each runner container, in GiB. None = no limit.
     pub memory_gb: Option<u64>,
+    /// Give the runner's jobs the host GPU's render nodes (/dev/dri): the image has
+    /// Mesa's GL and Vulkan drivers, and the entrypoint adds `runner` to the nodes'
+    /// groups. Docker on Linux only.
+    pub gpu: bool,
 }
 
 impl RepoConfig {
@@ -261,6 +266,7 @@ pub fn load(path: &Path) -> Result<Config> {
                 .unwrap_or(false),
             cpus: o.cpus.or(d.cpus),
             memory_gb: o.memory_gb.or(d.memory_gb),
+            gpu: o.gpu.or(d.gpu).unwrap_or(false),
         });
     }
     if repos.is_empty() {
@@ -288,6 +294,12 @@ pub fn load(path: &Path) -> Result<Config> {
         }
         if rc.cpus.is_some_and(|cpus| cpus.is_nan() || cpus <= 0.0) {
             bail!("repo {}: cpus must be greater than 0", rc.repo);
+        }
+        if rc.gpu && rc.runtime != RuntimeKind::Docker {
+            bail!(
+                "repo {}: gpu currently requires runtime = \"docker\"",
+                rc.repo
+            );
         }
         if rc.memory_gb == Some(0) {
             bail!("repo {}: memory_gb must be at least 1", rc.repo);
@@ -716,6 +728,7 @@ retain_workspace = true
             docker_layer_cache: false,
             cpus: None,
             memory_gb: None,
+            gpu: false,
         };
         assert_eq!(repo.slug(), "owner-project");
     }
@@ -773,5 +786,24 @@ mod resource_limit_tests {
         assert!(err.to_string().contains("cpus must be greater than 0"));
         let err = load_body(&dir, "[[repos]]\nrepo = \"o/p\"\nmemory_gb = 0\n").unwrap_err();
         assert!(err.to_string().contains("memory_gb must be at least 1"));
+    }
+
+    #[test]
+    fn gpu_defaults_off_and_needs_docker() {
+        let dir = TempDir::new("config-gpu");
+        let config = load_body(
+            &dir,
+            "[[repos]]\nrepo = \"o/gpu\"\ngpu = true\n[[repos]]\nrepo = \"o/plain\"\n",
+        )
+        .unwrap();
+        assert!(config.repos[0].gpu);
+        assert!(!config.repos[1].gpu);
+
+        let err = load_body(
+            &dir,
+            "[[repos]]\nrepo = \"o/p\"\nruntime = \"apple-container\"\ngpu = true\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("gpu currently requires runtime"));
     }
 }

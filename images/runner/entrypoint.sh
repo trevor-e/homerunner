@@ -67,4 +67,17 @@ if [ -z "${HOMERUNNER_JIT_CONFIG:-}" ]; then
   exit 64
 fi
 
+# GPU (`gpu = true`): join the groups that own the host's render nodes, by GID,
+# since the host's group numbers needn't match the image's.
+if [ -n "${HOMERUNNER_GPU:-}" ]; then
+  for node in /dev/dri/renderD* /dev/dri/card*; do
+    [ -e "$node" ] || continue
+    gid=$(stat -c %g "$node")
+    [ "$gid" -eq 0 ] && continue
+    group=$(getent group "$gid" | cut -d: -f1)
+    [ -n "$group" ] || { group=hostgpu$gid; groupadd -g "$gid" "$group"; }
+    usermod -aG "$group" runner
+  done
+fi
+
 exec runuser -u runner -- /home/runner/run.sh --jitconfig "$HOMERUNNER_JIT_CONFIG"

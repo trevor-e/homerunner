@@ -22,6 +22,7 @@ fn warm_repo(name: &str, reserved: u32, warm: u32, warm_for_min: u64, max: u32) 
         docker_layer_cache: false,
         cpus: None,
         memory_gb: None,
+        gpu: false,
     }
 }
 

@@ -42,6 +42,7 @@ caffeinate = true              # keep the Mac awake while a job is running
 docker_layer_cache = false     # opt in: persistent /var/lib/docker, isolated per repo + slot
 # cpus = 8                     # docker --cpus per runner container (job + its services); unset = no cap
 # memory_gb = 16                # docker --memory per runner container, GiB; unset = no cap
+# gpu = false                   # pass the host's /dev/dri; jobs get Mesa GL/Vulkan (Docker on Linux)
 
 [[repos]]
 repo = "trevor-e/adulting"     # busy repo: two listeners for an hour after each job

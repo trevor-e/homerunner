@@ -159,6 +159,10 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   containers run inside it and share the cap. `min_available_memory_gb` in
   `[supervisor]` holds new runners while the host's MemAvailable is below it,
   so a burst of heavy jobs queues instead of swapping. All are off by default.
+- `gpu = true` (Docker on Linux) passes the host's `/dev/dri` into the runner
+  and adds `runner` to the groups that own its render nodes. The image carries
+  Mesa's GL and Vulkan drivers, so Chromium can render WebGL on the GPU with
+  `--use-angle=vulkan` (or `gl-egl`) instead of SwiftShader. Off by default.
 - `docker_layer_cache = true` keeps build layers in an isolated volume per repo
   concurrency slot. Containers and networks are still cleared between jobs.
   Only enable it where jobs are allowed to reuse one another's build layers.

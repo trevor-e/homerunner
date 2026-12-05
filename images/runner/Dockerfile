@@ -168,6 +168,13 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libde265-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# Mesa's GL and Vulkan drivers, for repos with `gpu = true`: homerunner passes the
+# host's /dev/dri and the entrypoint gives `runner` its groups, so Chromium's ANGLE
+# renders WebGL on the GPU instead of SwiftShader (tactics' smoke suite: 2-3x faster).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 mesa-vulkan-drivers libvulkan1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Cargo's downloads (registry, git checkouts) are shared by every runner through
 # ~/.cache/cargo, a shared volume, so its baked bin/ stays the image's. The
 # entrypoint bind-mounts the directories (a symlink would change the paths

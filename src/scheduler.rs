@@ -738,6 +738,7 @@ async fn spawn_runner(app: &Arc<App>, repo_cfg: &RepoConfig) -> bool {
                 build_cache_max_gb: app.config.build_cache_max_gb,
                 cpus: repo_cfg.cpus,
                 memory_gb: repo_cfg.memory_gb,
+                gpu: repo_cfg.gpu,
             })
             .await?;
         anyhow::Ok((gh_id, container_id))

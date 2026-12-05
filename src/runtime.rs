@@ -59,6 +59,7 @@ pub struct SpawnSpec<'a> {
     pub build_cache_max_gb: u64,
     pub cpus: Option<f64>,
     pub memory_gb: Option<u64>,
+    pub gpu: bool,
 }
 
 async fn run(argv: &[&str]) -> Result<String> {
@@ -172,6 +173,11 @@ impl RuntimeKind {
                 }
                 if let Some(gb) = spec.memory_gb {
                     argv.extend(["--memory".into(), format!("{gb}g")]);
+                }
+                // The entrypoint adds `runner` to the render nodes' groups.
+                if spec.gpu && std::path::Path::new("/dev/dri").is_dir() {
+                    argv.extend(["--device".into(), "/dev/dri".into()]);
+                    argv.extend(["-e".into(), "HOMERUNNER_GPU=1".into()]);
                 }
             }
             // apple/container VMs default to 1GB RAM — far too small for CI.

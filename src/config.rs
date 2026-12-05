@@ -33,6 +33,8 @@ struct RepoDefaults {
     caffeinate: Option<bool>,
     registry_mirror: Option<String>,
     docker_layer_cache: Option<bool>,
+    cpus: Option<f64>,
+    memory_gb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +62,7 @@ struct SupervisorSection {
     poll_interval_s: Option<u64>,
     docker_cache_max_age_days: Option<u64>,
     build_cache_max_gb: Option<u64>,
+    min_available_memory_gb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -140,6 +143,11 @@ pub struct RepoConfig {
     pub registry_mirror: Option<String>,
     /// Reuse an isolated inner-Docker data volume for each concurrency slot.
     pub docker_layer_cache: bool,
+    /// Docker `--cpus` for each runner container (its jobs and their service
+    /// containers share it). None = no limit.
+    pub cpus: Option<f64>,
+    /// Docker `--memory` for each runner container, in GiB. None = no limit.
+    pub memory_gb: Option<u64>,
 }
 
 impl RepoConfig {
@@ -176,6 +184,9 @@ pub struct Config {
     /// A slot's build cache (`HOMERUNNER_BUILD_CACHE`) is wiped at runner start
     /// once it grows past this many GiB.
     pub build_cache_max_gb: u64,
+    /// Don't start another runner while the host's MemAvailable is below this
+    /// many GiB, so a burst of heavy jobs queues instead of swapping (0 = off).
+    pub min_available_memory_gb: u64,
     pub auth_source: String,
     /// Python versions baked into the Actions tool cache.
     pub python_versions: Vec<String>,
@@ -248,6 +259,8 @@ pub fn load(path: &Path) -> Result<Config> {
                 .docker_layer_cache
                 .or(d.docker_layer_cache)
                 .unwrap_or(false),
+            cpus: o.cpus.or(d.cpus),
+            memory_gb: o.memory_gb.or(d.memory_gb),
         });
     }
     if repos.is_empty() {
@@ -272,6 +285,12 @@ pub fn load(path: &Path) -> Result<Config> {
         }
         if rc.max == 0 {
             bail!("repo {}: max must be at least 1", rc.repo);
+        }
+        if rc.cpus.is_some_and(|cpus| cpus.is_nan() || cpus <= 0.0) {
+            bail!("repo {}: cpus must be greater than 0", rc.repo);
+        }
+        if rc.memory_gb == Some(0) {
+            bail!("repo {}: memory_gb must be at least 1", rc.repo);
         }
         if rc.docker_layer_cache && rc.runtime != RuntimeKind::Docker {
             bail!(
@@ -373,6 +392,7 @@ pub fn load(path: &Path) -> Result<Config> {
         poll_interval_s: raw.supervisor.poll_interval_s.unwrap_or(30),
         docker_cache_max_age_days: raw.supervisor.docker_cache_max_age_days.unwrap_or(30),
         build_cache_max_gb: raw.supervisor.build_cache_max_gb.unwrap_or(25),
+        min_available_memory_gb: raw.supervisor.min_available_memory_gb.unwrap_or(0),
         data_dir,
         auth_source: raw.auth.source.unwrap_or_else(|| "gh".into()),
         python_versions,
@@ -694,6 +714,8 @@ retain_workspace = true
             caffeinate: false,
             registry_mirror: None,
             docker_layer_cache: false,
+            cpus: None,
+            memory_gb: None,
         };
         assert_eq!(repo.slug(), "owner-project");
     }
@@ -704,5 +726,52 @@ retain_workspace = true
             toml_path(Path::new(r"C:\Users\runner\homerunner")),
             "C:/Users/runner/homerunner"
         );
+    }
+}
+
+#[cfg(test)]
+mod resource_limit_tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    fn load_body(dir: &TempDir, body: &str) -> Result<Config> {
+        let path = dir.path().join("config.toml");
+        let data_dir = dir.path().join("data").to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &path,
+            format!("[supervisor]\ndata_dir = \"{data_dir}\"\n{body}"),
+        )
+        .unwrap();
+        load(&path)
+    }
+
+    #[test]
+    fn limits_default_off_and_repos_override_defaults() {
+        let dir = TempDir::new("config-limits");
+        let config = load_body(
+            &dir,
+            "min_available_memory_gb = 12\n[defaults]\ncpus = 8\nmemory_gb = 12\n\
+             [[repos]]\nrepo = \"o/heavy\"\ncpus = 16.5\nmemory_gb = 24\n[[repos]]\nrepo = \"o/light\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.min_available_memory_gb, 12);
+        assert_eq!(config.repos[0].cpus, Some(16.5));
+        assert_eq!(config.repos[0].memory_gb, Some(24));
+        assert_eq!(config.repos[1].cpus, Some(8.0));
+        assert_eq!(config.repos[1].memory_gb, Some(12));
+
+        let plain = load_body(&dir, "[[repos]]\nrepo = \"o/p\"\n").unwrap();
+        assert_eq!(plain.min_available_memory_gb, 0);
+        assert_eq!(plain.repos[0].cpus, None);
+        assert_eq!(plain.repos[0].memory_gb, None);
+    }
+
+    #[test]
+    fn rejects_zero_limits() {
+        let dir = TempDir::new("config-limits-bad");
+        let err = load_body(&dir, "[[repos]]\nrepo = \"o/p\"\ncpus = 0\n").unwrap_err();
+        assert!(err.to_string().contains("cpus must be greater than 0"));
+        let err = load_body(&dir, "[[repos]]\nrepo = \"o/p\"\nmemory_gb = 0\n").unwrap_err();
+        assert!(err.to_string().contains("memory_gb must be at least 1"));
     }
 }

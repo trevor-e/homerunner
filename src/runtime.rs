@@ -57,6 +57,8 @@ pub struct SpawnSpec<'a> {
     pub docker_cache_volume: Option<&'a str>,
     pub docker_cache_slot: Option<u32>,
     pub build_cache_max_gb: u64,
+    pub cpus: Option<f64>,
+    pub memory_gb: Option<u64>,
 }
 
 async fn run(argv: &[&str]) -> Result<String> {
@@ -162,7 +164,16 @@ impl RuntimeKind {
 
         let mut argv: Vec<String> = vec![self.cli().into(), "run".into(), "-d".into()];
         match self {
-            RuntimeKind::Docker => argv.push("--privileged".into()),
+            RuntimeKind::Docker => {
+                argv.push("--privileged".into());
+                // The job and its service containers (inner Docker) share these.
+                if let Some(cpus) = spec.cpus {
+                    argv.extend(["--cpus".into(), cpus.to_string()]);
+                }
+                if let Some(gb) = spec.memory_gb {
+                    argv.extend(["--memory".into(), format!("{gb}g")]);
+                }
+            }
             // apple/container VMs default to 1GB RAM — far too small for CI.
             RuntimeKind::AppleContainer => {
                 argv.extend(["--cpus".into(), "4".into(), "--memory".into(), "6g".into()])

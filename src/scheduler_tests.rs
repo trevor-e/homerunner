@@ -20,6 +20,8 @@ fn warm_repo(name: &str, reserved: u32, warm: u32, warm_for_min: u64, max: u32) 
         caffeinate: false,
         registry_mirror: None,
         docker_layer_cache: false,
+        cpus: None,
+        memory_gb: None,
     }
 }
 
@@ -41,6 +43,7 @@ fn app(repos: Vec<RepoConfig>, max_total_runners: u32) -> Arc<App> {
         poll_interval_s: 30,
         docker_cache_max_age_days: 30,
         build_cache_max_gb: 25,
+        min_available_memory_gb: 0,
         auth_source: "env:HOMERUNNER_TEST_TOKEN".into(),
         python_versions: vec!["3.13".into()],
         node_version: "24".into(),
@@ -286,4 +289,18 @@ fn decay_takes_oldest_idle_beyond_floor_once_window_passes() {
 
     // At or under the floor nothing decays.
     assert!(decay_candidates(&runners, &[(rc, 4)], ts).is_empty());
+}
+
+#[test]
+fn reads_mem_available_from_meminfo() {
+    let meminfo =
+        "MemTotal:       61865984 kB\nMemFree:         8000000 kB\nMemAvailable:   12582912 kB\n";
+    assert_eq!(
+        crate::scheduler::parse_mem_available_gb(meminfo),
+        Some(12.0)
+    );
+    assert_eq!(
+        crate::scheduler::parse_mem_available_gb("MemTotal: 1 kB\n"),
+        None
+    );
 }

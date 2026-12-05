@@ -371,6 +371,8 @@ mod tests {
             caffeinate: false,
             registry_mirror: None,
             docker_layer_cache: false,
+            cpus: None,
+            memory_gb: None,
         }
     }
 
@@ -393,6 +395,7 @@ mod tests {
                 poll_interval_s: 30,
                 docker_cache_max_age_days: 30,
                 build_cache_max_gb: 25,
+                min_available_memory_gb: 0,
                 auth_source: "env:HOMERUNNER_TEST_TOKEN".into(),
                 python_versions: vec!["3.13".into()],
                 node_version: "24".into(),

@@ -154,6 +154,11 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
 - Optional `[[monitors]]` rules flag slow, repeatedly failing, OOM-killed, or
   regex-matching jobs. Rules can retain the matched workspace; see
   `config.example.toml`.
+- `cpus` and `memory_gb` (in `[defaults]` or per repo) cap each runner
+  container with Docker's `--cpus` and `--memory`; the job's service
+  containers run inside it and share the cap. `min_available_memory_gb` in
+  `[supervisor]` holds new runners while the host's MemAvailable is below it,
+  so a burst of heavy jobs queues instead of swapping. All are off by default.
 - `docker_layer_cache = true` keeps build layers in an isolated volume per repo
   concurrency slot. Containers and networks are still cleared between jobs.
   Only enable it where jobs are allowed to reuse one another's build layers.

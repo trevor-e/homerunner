@@ -305,3 +305,148 @@ fn reads_mem_available_from_meminfo() {
         None
     );
 }
+
+fn cached_repo(name: &str, max: u32) -> RepoConfig {
+    let mut rc = repo(name, 0, max);
+    rc.docker_layer_cache = true;
+    rc
+}
+
+fn starting(rc: &RepoConfig) -> RunnerInfo {
+    RunnerInfo::new(rc.clone(), RunnerState::Starting, String::new())
+}
+
+#[test]
+fn a_draining_runner_frees_its_slot_at_once() {
+    // Teardown (post-mortem copy, workspace snapshot, removal) must never
+    // hold a slot a queued job could use.
+    let rc = repo("owner/project", 0, 2);
+    let app = app(vec![rc.clone()], 2);
+    assert!(app.reserve_runner("a".into(), starting(&rc)));
+    assert!(app.reserve_runner("b".into(), starting(&rc)));
+    assert!(!app.reserve_runner("c".into(), starting(&rc)));
+
+    let released = app.release_slot("a", true).unwrap();
+    assert_eq!(released.state, RunnerState::Draining);
+    assert!(released.draining_since.is_some());
+    assert_eq!(app.live_count(None), 1);
+    assert!(app.reserve_runner("c".into(), starting(&rc)));
+    assert!(app.release_slot("missing", true).is_none());
+}
+
+#[test]
+fn a_cache_lane_stays_taken_until_the_container_exits() {
+    let rc = cached_repo("owner/project", 2);
+    let app = app(vec![rc.clone()], 4);
+    assert!(app.reserve_runner("a".into(), starting(&rc)));
+    assert!(app.reserve_runner("b".into(), starting(&rc)));
+
+    // Stopping, not yet exited: its inner dockerd may still use lane 0.
+    app.release_slot("a", false);
+    assert!(!app.reserve_runner("c".into(), starting(&rc)));
+
+    // Exited: the lane goes to the next runner, teardown or not.
+    app.release_slot("a", true);
+    assert!(app.reserve_runner("c".into(), starting(&rc)));
+    assert_eq!(app.runners.lock().unwrap()["c"].docker_cache_slot, Some(0));
+}
+
+#[test]
+fn snapshot_lists_draining_runners_apart_from_live_ones() {
+    let rc = repo("owner/project", 0, 2);
+    let app = app(vec![rc.clone()], 2);
+    app.reserve_runner("a".into(), starting(&rc));
+    app.release_slot("a", true);
+    let snapshot = app.snapshot();
+    assert_eq!(snapshot["runners"].as_array().unwrap().len(), 0);
+    assert_eq!(snapshot["draining"][0]["name"], "a");
+    assert_eq!(snapshot["repos"][0]["draining"], 1);
+}
+
+#[test]
+fn burst_counts_starting_runners_and_respects_the_repo_max() {
+    let rc = repo("owner/project", 0, 4);
+    let other = repo("owner/other", 0, 4);
+    let mut runners = HashMap::new();
+    runners.insert("starting".to_string(), starting(&rc));
+    runners.insert("idle".to_string(), listener(&rc, now()));
+    let mut busy = listener(&rc, now());
+    busy.state = RunnerState::Busy;
+    runners.insert("busy".to_string(), busy);
+    let mut draining = listener(&rc, now());
+    draining.state = RunnerState::Draining;
+    runners.insert("draining".to_string(), draining);
+    runners.insert("other".to_string(), listener(&other, now()));
+
+    // 5 queued, 2 runners about to take jobs: 3 short, but only 1 slot left
+    // under max 4 (starting, idle and busy occupy; draining doesn't).
+    assert_eq!(burst_need(&runners, &rc, 5), 1);
+    assert_eq!(burst_need(&runners, &rc, 2), 0);
+
+    // A listener being scaled down can't take a job.
+    runners.get_mut("idle").unwrap().decaying = true;
+    assert_eq!(burst_need(&runners, &rc, 2), 1);
+}
+
+#[test]
+fn preemption_takes_only_idle_listeners_of_repos_with_nothing_queued() {
+    let needy = repo("owner/needy", 0, 5);
+    let idle_repo = repo("owner/idle", 0, 2);
+    let busy_repo = repo("owner/busy", 0, 2);
+    let unpolled = repo("owner/unpolled", 0, 2);
+    let ts = now();
+    let mut runners = HashMap::new();
+    runners.insert("needy-own".to_string(), listener(&needy, ts - 600.0));
+    runners.insert("idle-old".to_string(), listener(&idle_repo, ts - 900.0));
+    runners.insert("idle-new".to_string(), listener(&idle_repo, ts - 300.0));
+    runners.insert("busy-repo".to_string(), listener(&busy_repo, ts - 900.0));
+    runners.insert("unpolled".to_string(), listener(&unpolled, ts - 900.0));
+    let queued: HashMap<String, u32> = [
+        ("owner/needy".to_string(), 3),
+        ("owner/idle".to_string(), 0),
+        ("owner/busy".to_string(), 1),
+    ]
+    .into();
+
+    // Oldest first, never the needy repo's own, a repo with queued jobs, or a
+    // repo the poll couldn't read.
+    assert_eq!(
+        preemption_victims(&runners, "owner/needy", 1, &queued, 60.0, ts),
+        vec!["idle-old".to_string()]
+    );
+    assert_eq!(
+        preemption_victims(&runners, "owner/needy", 5, &queued, 60.0, ts),
+        vec!["idle-old".to_string(), "idle-new".to_string()]
+    );
+
+    // A young listener keeps its grace; one already decaying isn't re-picked.
+    runners.get_mut("idle-new").unwrap().created_at = ts - 10.0;
+    runners.get_mut("idle-old").unwrap().decaying = true;
+    assert!(preemption_victims(&runners, "owner/needy", 5, &queued, 60.0, ts).is_empty());
+}
+
+#[test]
+fn preemption_never_undercuts_a_reserved_floor() {
+    let floor = repo("owner/floor", 1, 3);
+    let ts = now();
+    let mut runners = HashMap::new();
+    runners.insert("a".to_string(), listener(&floor, ts - 900.0));
+    runners.insert("b".to_string(), listener(&floor, ts - 800.0));
+    let queued: HashMap<String, u32> = [
+        ("owner/needy".to_string(), 2),
+        ("owner/floor".to_string(), 0),
+    ]
+    .into();
+    assert_eq!(
+        preemption_victims(&runners, "owner/needy", 2, &queued, 60.0, ts),
+        vec!["a".to_string()]
+    );
+    // A busy runner counts toward the floor: both idle ones may go.
+    let mut busy = listener(&floor, ts - 100.0);
+    busy.state = RunnerState::Busy;
+    runners.insert("busy".to_string(), busy);
+    assert_eq!(
+        preemption_victims(&runners, "owner/needy", 2, &queued, 60.0, ts).len(),
+        2
+    );
+}

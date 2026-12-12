@@ -545,6 +545,8 @@ mod tests {
                 monitor_alerts: std::collections::HashSet::new(),
                 retain_workspace: false,
                 docker_cache_slot: None,
+                exited: false,
+                draining_since: None,
             },
         );
         let response = router(app)

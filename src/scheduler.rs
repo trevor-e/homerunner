@@ -50,6 +50,10 @@ pub enum RunnerState {
     Starting,
     Listening,
     Busy,
+    /// Done with GitHub: the container exited, or is being stopped, and its
+    /// teardown (post-mortem capture, removal, cleanup) is under way. Holds
+    /// no runner slot, so a queued job never waits behind a teardown.
+    Draining,
     Exited,
     Failed,
 }
@@ -60,6 +64,7 @@ impl RunnerState {
             RunnerState::Starting => "starting",
             RunnerState::Listening => "listening",
             RunnerState::Busy => "busy",
+            RunnerState::Draining => "draining",
             RunnerState::Exited => "exited",
             RunnerState::Failed => "failed",
         }
@@ -104,6 +109,11 @@ pub struct RunnerInfo {
     pub retain_workspace: bool,
     /// Stable per-repository cache lane. No two live runners share a lane.
     pub docker_cache_slot: Option<u32>,
+    /// The container has exited, so its inner dockerd no longer uses the
+    /// cache volume, even if teardown is still running.
+    pub exited: bool,
+    /// When the runner stopped holding a slot (container exit or preemption).
+    pub draining_since: Option<f64>,
 }
 
 impl RunnerInfo {
@@ -130,7 +140,15 @@ impl RunnerInfo {
             monitor_alerts: HashSet::new(),
             retain_workspace: false,
             docker_cache_slot: None,
+            exited: false,
+            draining_since: None,
         }
+    }
+
+    /// A cache lane stays taken until the container that mounts it is gone:
+    /// two inner dockerds must never share a volume.
+    fn holds_cache_slot(&self) -> bool {
+        self.state.occupies_slot() || (self.state == RunnerState::Draining && !self.exited)
     }
 
     fn push_log(&mut self, line: String) {
@@ -270,7 +288,7 @@ impl App {
             let used: HashSet<u32> = runners
                 .values()
                 .filter(|runner| {
-                    runner.state.occupies_slot() && runner.repo_cfg.repo == info.repo_cfg.repo
+                    runner.holds_cache_slot() && runner.repo_cfg.repo == info.repo_cfg.repo
                 })
                 .filter_map(|runner| runner.docker_cache_slot)
                 .collect();
@@ -281,6 +299,19 @@ impl App {
         }
         runners.insert(name, info);
         true
+    }
+
+    /// Stop counting a runner against the repo and global caps. With `exited`
+    /// (its container is gone) its cache lane is free for the next runner too.
+    fn release_slot(&self, name: &str, exited: bool) -> Option<RunnerInfo> {
+        let mut runners = self.runners.lock().unwrap();
+        let info = runners.get_mut(name)?;
+        if info.state != RunnerState::Draining {
+            info.state = RunnerState::Draining;
+            info.draining_since = Some(now());
+        }
+        info.exited |= exited;
+        Some(info.clone())
     }
 
     fn record_runner(&self, name: &str, ended_at: Option<f64>, exit_code: Option<i64>) {
@@ -340,7 +371,19 @@ impl App {
                 "warm_until": self.warm_until(rc),
                 "live": runners.values()
                     .filter(|r| r.state.live() && r.repo_cfg.repo == rc.repo).count(),
+                "draining": runners.values()
+                    .filter(|r| r.state == RunnerState::Draining && r.repo_cfg.repo == rc.repo).count(),
             })).collect::<Vec<_>>(),
+            // Teardowns in progress. They hold no slot; listed so it shows.
+            "draining": runners.iter()
+                .filter(|(_, r)| r.state == RunnerState::Draining)
+                .map(|(name, r)| json!({
+                    "name": name,
+                    "repo": r.repo_cfg.repo,
+                    "job": r.job,
+                    "draining_since": r.draining_since,
+                    "exited": r.exited,
+                })).collect::<Vec<_>>(),
             "runners": runners.iter()
                 .filter(|(_, r)| r.state.live())
                 .map(|(name, r)| json!({
@@ -399,7 +442,9 @@ async fn run_cleanup(app: &Arc<App>) {
 
 /// Slow queued-jobs poll, only for repos that can burst (max > reserved —
 /// which includes fully on-demand repos with reserved = 0). Spawns until
-/// every queued job has an idle listener, within per-repo and global caps.
+/// every queued job has a listener, within per-repo and global caps,
+/// stopping other repos' idle listeners when the global cap is what's in
+/// the way.
 async fn burst_poller(app: Arc<App>) {
     let bursty: Vec<RepoConfig> = app
         .config
@@ -413,57 +458,205 @@ async fn burst_poller(app: Arc<App>) {
     }
     loop {
         tokio::time::sleep(Duration::from_secs(app.config.poll_interval_s)).await;
-        for repo_cfg in &bursty {
-            if app
-                .degraded
-                .lock()
-                .unwrap()
-                .contains_key(repo_cfg.runtime.name())
-            {
-                continue;
-            }
-            let Ok(queued) = app
-                .github
-                .count_queued_jobs(&repo_cfg.repo, &repo_cfg.labels)
-                .await
-            else {
-                continue;
-            };
-            if queued == 0 {
-                continue;
-            }
-            loop {
-                let (idle, live_repo) = {
-                    let runners = app.runners.lock().unwrap();
-                    let idle = runners
-                        .values()
-                        .filter(|r| {
-                            r.state == RunnerState::Listening && r.repo_cfg.repo == repo_cfg.repo
-                        })
-                        .count() as u32;
-                    let live = runners
-                        .values()
-                        .filter(|r| r.state.live() && r.repo_cfg.repo == repo_cfg.repo)
-                        .count() as u32;
-                    (idle, live)
-                };
-                if idle >= queued
-                    || live_repo >= repo_cfg.max
-                    || app.live_count(None) >= app.config.max_total_runners
-                {
-                    break;
-                }
-                app.log(
-                    "info",
-                    "burst",
-                    &format!("{}: {queued} queued job(s), scaling up", repo_cfg.repo),
-                );
-                app.emit("burst", json!({"repo": repo_cfg.repo, "queued": queued}));
-                if !spawn_runner(&app, repo_cfg).await {
-                    break;
-                }
-            }
+        burst_once(&app, &bursty).await;
+    }
+}
+
+/// A listener younger than this is never preempted: it may be picking up the
+/// job it was started for.
+const PREEMPT_GRACE_S: f64 = 60.0;
+
+async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
+    // Poll every repo before acting: preemption may only take listeners from
+    // repos known to have nothing queued.
+    let mut queued: HashMap<String, u32> = HashMap::new();
+    for repo_cfg in bursty {
+        if app
+            .degraded
+            .lock()
+            .unwrap()
+            .contains_key(repo_cfg.runtime.name())
+        {
+            continue;
         }
+        if let Ok(count) = app
+            .github
+            .count_queued_jobs(&repo_cfg.repo, &repo_cfg.labels)
+            .await
+        {
+            queued.insert(repo_cfg.repo.clone(), count);
+        }
+    }
+    for repo_cfg in bursty {
+        let Some(&waiting) = queued.get(&repo_cfg.repo).filter(|n| **n > 0) else {
+            continue;
+        };
+        let mut want = burst_need(&app.runners.lock().unwrap(), repo_cfg, waiting);
+        if want == 0 {
+            continue;
+        }
+        // While runners keep failing (spawn errors, exits without a job),
+        // probe with one at a time.
+        if app
+            .backoff
+            .lock()
+            .unwrap()
+            .get(&repo_cfg.repo)
+            .is_some_and(|failures| *failures >= 2)
+        {
+            want = 1;
+        }
+        if !memory_allows_spawn(app) {
+            return;
+        }
+        let free = app
+            .config
+            .max_total_runners
+            .saturating_sub(app.live_count(None));
+        if free < want {
+            preempt(app, repo_cfg, want - free, &queued).await;
+        }
+        app.log(
+            "info",
+            "burst",
+            &format!(
+                "{}: {waiting} queued job(s), starting {want} runner(s)",
+                repo_cfg.repo
+            ),
+        );
+        app.emit(
+            "burst",
+            json!({"repo": repo_cfg.repo, "queued": waiting, "starting": want}),
+        );
+        // Reserve now, launch in the background: one slow `docker run` must
+        // not hold up the others or the next poll.
+        for _ in 0..want {
+            let Some(name) = reserve_new_runner(app, repo_cfg) else {
+                break;
+            };
+            let app = app.clone();
+            let repo_cfg = repo_cfg.clone();
+            tokio::spawn(async move {
+                launch_runner(&app, &repo_cfg, name).await;
+            });
+        }
+    }
+}
+
+/// How many runners to start for `queued` jobs: one per job without a
+/// listener (or a runner on its way to listening), within the repo's max.
+fn burst_need(runners: &HashMap<String, RunnerInfo>, rc: &RepoConfig, queued: u32) -> u32 {
+    let mine = || runners.values().filter(|r| r.repo_cfg.repo == rc.repo);
+    let ready = mine()
+        .filter(|r| {
+            !r.decaying && matches!(r.state, RunnerState::Starting | RunnerState::Listening)
+        })
+        .count() as u32;
+    let occupying = mine().filter(|r| r.state.occupies_slot()).count() as u32;
+    queued
+        .saturating_sub(ready)
+        .min(rc.max.saturating_sub(occupying))
+}
+
+/// Idle listeners to stop so `repo` can start `needed` more runners: only
+/// other repos' listeners, only from repos the poll found with nothing
+/// queued (no job of theirs is about to land on one), never below a repo's
+/// 24/7 `reserved` floor, never one younger than `grace_s`. Oldest first.
+fn preemption_victims(
+    runners: &HashMap<String, RunnerInfo>,
+    repo: &str,
+    needed: u32,
+    queued: &HashMap<String, u32>,
+    grace_s: f64,
+    ts: f64,
+) -> Vec<String> {
+    // Per repo, live runners above its reserved floor: the most it can give up.
+    let mut live: HashMap<&str, (u32, u32)> = HashMap::new();
+    for r in runners.values().filter(|r| r.state.live()) {
+        live.entry(r.repo_cfg.repo.as_str())
+            .or_insert((0, r.repo_cfg.reserved))
+            .0 += 1;
+    }
+    let mut spare: HashMap<&str, u32> = live
+        .into_iter()
+        .map(|(repo, (count, reserved))| (repo, count.saturating_sub(reserved)))
+        .collect();
+    let mut idle: Vec<(&String, &RunnerInfo)> = runners
+        .iter()
+        .filter(|(_, r)| {
+            r.state == RunnerState::Listening
+                && !r.decaying
+                && r.repo_cfg.repo != repo
+                && queued.get(&r.repo_cfg.repo) == Some(&0)
+                && ts - r.created_at >= grace_s
+        })
+        .collect();
+    idle.sort_by(|a, b| a.1.created_at.total_cmp(&b.1.created_at));
+    let mut out = Vec::new();
+    for (name, r) in idle {
+        if out.len() as u32 >= needed {
+            break;
+        }
+        let Some(count) = spare.get_mut(r.repo_cfg.repo.as_str()) else {
+            continue;
+        };
+        if *count > 0 {
+            *count -= 1;
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Stop up to `needed` idle listeners of other repos so `repo_cfg`'s queued
+/// jobs get their slots. They drain at once (the slot is free before the
+/// kill lands); the reap path treats them like decay, with no backoff.
+async fn preempt(
+    app: &Arc<App>,
+    repo_cfg: &RepoConfig,
+    needed: u32,
+    queued: &HashMap<String, u32>,
+) {
+    let victims: Vec<(String, String, crate::config::RuntimeKind, String)> = {
+        let mut runners = app.runners.lock().unwrap();
+        let names = preemption_victims(
+            &runners,
+            &repo_cfg.repo,
+            needed,
+            queued,
+            PREEMPT_GRACE_S,
+            now(),
+        );
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let info = runners.get_mut(&name)?;
+                info.decaying = true;
+                info.state = RunnerState::Draining;
+                info.draining_since = Some(now());
+                Some((
+                    name,
+                    info.repo_cfg.repo.clone(),
+                    info.repo_cfg.runtime,
+                    info.container_id.clone(),
+                ))
+            })
+            .collect()
+    };
+    for (name, victim_repo, kind, container_id) in victims {
+        app.log(
+            "info",
+            "preempt",
+            &format!(
+                "{name} idle for {victim_repo}; stopping it for {}'s queued jobs",
+                repo_cfg.repo
+            ),
+        );
+        app.emit(
+            "preempt",
+            json!({"runner": name, "repo": victim_repo, "for": repo_cfg.repo}),
+        );
+        kind.kill(&container_id).await;
     }
 }
 
@@ -690,18 +883,27 @@ async fn spawn_runner(app: &Arc<App>, repo_cfg: &RepoConfig) -> bool {
     if !memory_allows_spawn(app) {
         return false;
     }
+    let Some(name) = reserve_new_runner(app, repo_cfg) else {
+        return false;
+    };
+    launch_runner(app, repo_cfg, name).await
+}
+
+/// Reserve a slot (and cache lane) for a new runner, before awaiting GitHub
+/// or the runtime. Reap/top-up/burst tasks run concurrently and otherwise
+/// can race past the per-repo or global cap.
+fn reserve_new_runner(app: &Arc<App>, repo_cfg: &RepoConfig) -> Option<String> {
     let name = format!(
         "hr-{}-{:06x}",
         repo_cfg.slug(),
         rand::random::<u32>() & 0xff_ffff
     );
-    let mut info = RunnerInfo::new(repo_cfg.clone(), RunnerState::Starting, String::new());
+    let info = RunnerInfo::new(repo_cfg.clone(), RunnerState::Starting, String::new());
+    app.reserve_runner(name.clone(), info).then_some(name)
+}
 
-    // Reserve before awaiting GitHub or the runtime. Reap/top-up tasks run
-    // concurrently and otherwise can race past the per-repo or global cap.
-    if !app.reserve_runner(name.clone(), info.clone()) {
-        return false;
-    }
+/// Register and start a runner whose slot `reserve_new_runner` holds.
+async fn launch_runner(app: &Arc<App>, repo_cfg: &RepoConfig, name: String) -> bool {
     let docker_cache_slot = app
         .runners
         .lock()
@@ -770,14 +972,16 @@ async fn spawn_runner(app: &Arc<App>, repo_cfg: &RepoConfig) -> bool {
             true
         }
         Err(err) => {
-            info.state = RunnerState::Failed;
-            app.runners.lock().unwrap().insert(name.clone(), info);
+            if let Some(info) = app.runners.lock().unwrap().get_mut(&name) {
+                info.state = RunnerState::Failed;
+            }
             *app.backoff
                 .lock()
                 .unwrap()
                 .entry(repo_cfg.repo.clone())
                 .or_default() += 1;
             app.record_runner(&name, Some(now()), None);
+            app.runners.lock().unwrap().remove(&name);
             app.log("error", "spawn", &format!("{name} failed: {err}"));
             false
         }
@@ -814,6 +1018,42 @@ async fn watch_exit(
 ) {
     let code = kind.wait(&container_id).await;
 
+    // The container is gone, so its slot and cache lane are free now: queued
+    // jobs never wait on the post-mortem capture, removal and cleanup below.
+    let Some(released) = app.release_slot(&name, true) else {
+        kind.remove(&container_id).await;
+        return;
+    };
+    let exited_at = now();
+    let repo_cfg = released.repo_cfg.clone();
+    let delay = {
+        let mut backoff = app.backoff.lock().unwrap();
+        let entry = backoff.entry(repo_cfg.repo.clone()).or_default();
+        if released.ran_job {
+            *entry = 0;
+            0
+        } else if released.decaying {
+            0 // deliberate scale-down or preemption, not a crash
+        } else {
+            *entry += 1;
+            60u64.min(2u64.pow((*entry).min(6)))
+        }
+    };
+    if released.ran_job {
+        app.touch_job(&repo_cfg.repo);
+    }
+    app.update_caffeinate();
+    {
+        let app = app.clone();
+        let repo_cfg = repo_cfg.clone();
+        tokio::spawn(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            top_up(&app, &repo_cfg).await;
+        });
+    }
+
     // The conclusion arrives via the log watcher; give it a moment to land
     // before deciding whether this workspace is worth keeping.
     for _ in 0..6 {
@@ -829,11 +1069,14 @@ async fn watch_exit(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let Some(info) = app.runners.lock().unwrap().get(&name).cloned() else {
-        kind.remove(&container_id).await;
-        return;
-    };
-    let (repo_cfg, ran_job) = (info.repo_cfg.clone(), info.ran_job);
+    let info = app
+        .runners
+        .lock()
+        .unwrap()
+        .get(&name)
+        .cloned()
+        .unwrap_or(released);
+    let ran_job = info.ran_job;
     let job_id = info.job["job_id"].as_i64();
 
     // Post-mortem capture, before the container is destroyed: the runner's
@@ -1007,20 +1250,8 @@ async fn watch_exit(
     }
     app.record_runner(&name, Some(now()), Some(code));
     app.runners.lock().unwrap().remove(&name);
+    let teardown_s = now() - exited_at;
 
-    let delay = {
-        let mut backoff = app.backoff.lock().unwrap();
-        let entry = backoff.entry(repo_cfg.repo.clone()).or_default();
-        if ran_job {
-            *entry = 0;
-            0
-        } else if info.decaying {
-            0 // deliberate scale-down, not a crash
-        } else {
-            *entry += 1;
-            60u64.min(2u64.pow((*entry).min(6)))
-        }
-    };
     app.emit(
         "runner_reaped",
         json!({
@@ -1032,14 +1263,14 @@ async fn watch_exit(
             "job_id": job_id,
             "decayed": info.decaying,
             "oom": oom,
+            "teardown_s": teardown_s,
         }),
     );
     if ran_job {
-        app.touch_job(&repo_cfg.repo);
         app.log(
             "info",
             "reap",
-            &format!("{name} finished its job (exit {code})"),
+            &format!("{name} finished its job (exit {code}; teardown {teardown_s:.0}s after its slot was released)"),
         );
     } else {
         if !info.decaying {
@@ -1054,12 +1285,6 @@ async fn watch_exit(
             let _ = app.github.delete_runner(&repo_cfg.repo, gh_id).await;
         }
     }
-    app.update_caffeinate();
-
-    if delay > 0 {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-    }
-    top_up(&app, &repo_cfg).await;
 }
 
 async fn watch_logs(
@@ -1082,7 +1307,8 @@ async fn watch_logs(
             info.push_log(line.clone());
             if let Some(caps) = RUNNING_JOB_RE.captures(&line) {
                 // The runner prints each diagnostic both bare and timestamped.
-                if info.state != RunnerState::Busy {
+                // A draining runner (preempted or exited) never takes a slot back.
+                if info.state == RunnerState::Listening {
                     info.state = RunnerState::Busy;
                     info.busy_at = Some(now());
                     info.ran_job = true;

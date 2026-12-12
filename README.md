@@ -176,9 +176,12 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   is unchanged since the slot's previous job that job's mtime, so cargo
   rebuilds only what changed, as after a `git checkout` on a laptop. A
   job-completed hook records the mtimes; a job that dies first leaves none,
-  and the next one rebuilds the workspace. The cache starts over once it is
-  bigger than `build_cache_max_gb` (default 25) and goes with the volume
-  after `docker_cache_max_age_days` unused. Off homerunner the command is
+  and the next one rebuilds the workspace. Past `build_cache_max_gb`
+  (default 25) a runner's start trims the cache in the background, evicting
+  the least recently used incremental state and then build units down to 80%
+  of the limit, so it never goes cold; the job's `homerunner-build-cache`
+  waits for a trim in progress. It measures at most every 6 hours per slot.
+  The cache goes with the volume after `docker_cache_max_age_days` unused. Off homerunner the command is
   missing, so guard it:
 
   ```yaml
@@ -198,7 +201,12 @@ metadata, event, cache, and service-log retention are all bounded in config.
   listeners (default 0) stay up 24/7 instead, for repos where the 30s
   on-demand latency matters more than an idle runner's RAM. Queued jobs
   burst the pool up to `max` either way; if `max == reserved` everywhere,
-  nothing ever polls.
+  nothing ever polls. When `max_total_runners` is what stops a burst, the
+  poll stops idle listeners of repos with nothing queued (never below their
+  `reserved`) to make room. A runner stops counting against any cap the
+  moment its container exits: copying its logs, snapshotting a failed
+  workspace, removing the container and cleanup all happen off the slot
+  (`homerunner status` lists them as draining).
 - The supervisor itself is a small Rust process that mostly sleeps, and
   `install` registers it as a launchd *Background* process so it yields
   CPU/IO to whatever else the machine does. What a job costs is up to the

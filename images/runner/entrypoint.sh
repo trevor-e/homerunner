@@ -46,20 +46,24 @@ mount --bind /home/runner/.cache/cargo/registry /home/runner/.cargo/registry
 mount --bind /home/runner/.cache/cargo/git /home/runner/.cargo/git
 
 # The slot's build cache: a directory in its persistent Docker volume, bind-mounted
-# where jobs can write it, for `homerunner-build-cache`. Wiped once it outgrows
-# HOMERUNNER_BUILD_CACHE_MAX_GB; the volume itself goes after
+# where jobs can write it, for `homerunner-build-cache`. Kept under
+# HOMERUNNER_BUILD_CACHE_MAX_GB by evicting its least recently used build output
+# (never by starting it over); the volume itself goes after
 # docker_cache_max_age_days unused.
 if [ -n "${HOMERUNNER_CACHE_SLOT:-}" ] && mountpoint -q /var/lib/docker; then
   build=/var/lib/docker/homerunner-build
-  max_kb=$(( ${HOMERUNNER_BUILD_CACHE_MAX_GB:-25} * 1024 * 1024 ))
-  if [ -d "$build" ] && [ "$(du -sxk "$build" | cut -f1)" -gt "$max_kb" ]; then
-    echo "build cache over ${HOMERUNNER_BUILD_CACHE_MAX_GB:-25} GiB; starting it over" >&2
-    rm -rf "$build"
-  fi
   install -d -o runner -g runner "$build" /home/runner/.build-cache
   mount --bind "$build" /home/runner/.build-cache
   export HOMERUNNER_BUILD_CACHE=/home/runner/.build-cache
   export ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/opt/homerunner/job-completed.sh
+  # Trim in the background, so measuring a big cache never delays the runner's
+  # registration. The lock is taken here, before the runner starts, and only the
+  # trim keeps it (fd 9 is closed before exec), so a job's
+  # `homerunner-build-cache` waits for the trim rather than racing it.
+  exec 9>"$build/.lock"
+  flock 9
+  homerunner-build-cache --trim "${HOMERUNNER_BUILD_CACHE_MAX_GB:-25}" &
+  exec 9>&-
 fi
 
 if [ -z "${HOMERUNNER_JIT_CONFIG:-}" ]; then

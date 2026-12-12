@@ -13,16 +13,39 @@ The runner's job-completed hook (`homerunner-build-cache --save`) records the
 mtimes for the next job. A job that never saves (killed runner) leaves no record,
 and the next job rebuilds the workspace: the record is deleted before anything
 builds, so it can only describe the build the cache holds.
+
+`homerunner-build-cache --trim MAX_GB`, which the entrypoint starts in the
+background, keeps the cache under MAX_GB without throwing it away: it evicts
+least recently used incremental state first, then least recently used build
+units, down to TRIM_TO of the limit. It runs at most every TRIM_EVERY_S per
+cache, since measuring a big cache under load can take minutes. The entrypoint
+takes the cache's lock (LOCK) before the runner starts and hands it to the
+trim, and every other mode takes the lock too, so nothing builds in the cache
+while units are being removed.
 """
 
+import fcntl
 import json
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
+import time
 
 CACHE = os.environ.get("HOMERUNNER_BUILD_CACHE", "")
 RECORD = os.path.join(CACHE, "mtimes.json")
 PENDING = os.path.join(CACHE, "pending-save")
+LOCK = os.path.join(CACHE, ".lock")
+TRIM_STATE = os.path.join(CACHE, "trim-state.json")
+TRIM_EVERY_S = 6 * 3600
+TRIM_TO = 0.8
+# Cargo's classic layout names a unit's outputs `<name>-<16 hex digit hash>[.<ext>]`,
+# the same hash across .fingerprint/, deps/, build/ and examples/. Its newer
+# build-dir layout keeps each unit in build/<name>/<hash>/{fingerprint,out}.
+UNIT_HASH = re.compile(r"-([0-9a-f]{16})(?:\.[^/]*)?$")
+HASH_DIR = re.compile(r"^[0-9a-f]{16}$")
 
 
 def tracked(root):
@@ -86,6 +109,162 @@ def restore(dirs):
             print(f"homerunner-build-cache: {target} already exists; not cached")
 
 
+def lock_cache():
+    """Wait for the cache's lock (held by a trim in progress); None if there is none."""
+    try:
+        f = open(LOCK)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("homerunner-build-cache: waiting for the cache trim to finish")
+        start = time.monotonic()
+        fcntl.flock(f, fcntl.LOCK_EX)
+        print(f"homerunner-build-cache: waited {time.monotonic() - start:.0f}s")
+    return f
+
+
+def usage(path, seen, skip=frozenset()):
+    """(bytes on disk, last use) under path, leaving out `skip`; hard links count once.
+
+    Last use is the newest file atime or mtime. A directory's atime doesn't count:
+    walking the cache (this function) reads every directory, but never a file.
+    """
+    total, newest = 0, 0.0
+    stack = [path]
+    while stack:
+        p = stack.pop()
+        if p in skip:
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        is_dir = stat.S_ISDIR(st.st_mode)
+        newest = max(newest, st.st_mtime if is_dir else max(st.st_atime, st.st_mtime))
+        if (st.st_dev, st.st_ino) not in seen:
+            seen.add((st.st_dev, st.st_ino))
+            total += st.st_blocks * 512
+        if is_dir:
+            try:
+                stack.extend(e.path for e in os.scandir(p))
+            except OSError:
+                pass
+    return total, newest
+
+
+def profiles(target_root):
+    """Cargo profile directories (debug/, release/, ...) under target_root."""
+    for root, dirs, files in os.walk(target_root):
+        if ".fingerprint" in dirs or ".cargo-lock" in files:
+            dirs[:] = []
+            yield root
+
+
+def units(profile, seen):
+    """(incremental, build) units of one profile: [(last_used, bytes, [paths])].
+
+    A build unit is every output sharing one hash, last used when cargo last read
+    its fingerprint. Its fingerprint goes first in the path list, so a unit cut
+    short mid-removal is rebuilt, never trusted.
+    """
+    incremental = []
+    inc = os.path.join(profile, "incremental")
+    for e in os.scandir(inc) if os.path.isdir(inc) else []:
+        size, used = usage(e.path, seen)
+        incremental.append((used, size, [e.path]))
+    groups = {}
+    build_dir = os.path.join(profile, "build")
+    for pkg in os.scandir(build_dir) if os.path.isdir(build_dir) else []:
+        for e in os.scandir(pkg.path) if pkg.is_dir(follow_symlinks=False) else []:
+            fingerprint = os.path.join(e.path, "fingerprint")
+            if HASH_DIR.match(e.name) and os.path.isdir(fingerprint):
+                size, _ = usage(e.path, seen)
+                used = usage(fingerprint, set())[1]
+                groups[e.name] = {"used": used, "fp_used": used, "size": size,
+                                  "paths": [fingerprint, e.path]}
+    for sub in (".fingerprint", "deps", "build", "examples"):
+        d = os.path.join(profile, sub)
+        if not os.path.isdir(d):
+            continue
+        for e in os.scandir(d):
+            m = UNIT_HASH.search(e.name)
+            if not m:
+                continue
+            size, used = usage(e.path, seen)
+            g = groups.setdefault(m.group(1), {"used": 0.0, "fp_used": None, "size": 0, "paths": []})
+            g["size"] += size
+            g["used"] = max(g["used"], used)
+            if sub == ".fingerprint":
+                g["fp_used"] = used
+                g["paths"].insert(0, e.path)
+            else:
+                g["paths"].append(e.path)
+    build = [
+        (g["fp_used"] if g["fp_used"] is not None else g["used"], g["size"], g["paths"])
+        for g in groups.values()
+    ]
+    return incremental, build
+
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def trim(max_gb, force=False):
+    """Evict least recently used units until the cache is under TRIM_TO * max_gb.
+
+    The caller holds the lock. Returns the bytes freed.
+    """
+    try:
+        with open(TRIM_STATE) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    if not force and time.time() - state.get("checked_at", 0) < TRIM_EVERY_S:
+        return 0
+    limit = max_gb * 1024**3
+    seen = set()
+    target = os.path.join(CACHE, "target")
+    incremental, build = [], []
+    for profile in profiles(target) if os.path.isdir(target) else []:
+        i, b = units(profile, seen)
+        incremental += i
+        build += b
+    in_units = {p for u in incremental + build for p in u[2]}
+    total = usage(CACHE, seen, in_units)[0] + sum(u[1] for u in incremental + build)
+    freed = 0
+    if total > limit:
+        goal = total - TRIM_TO * limit
+        # Incremental state only speeds up recompiling changed crates: it goes first.
+        for _used, size, paths in sorted(incremental) + sorted(build):
+            if freed >= goal:
+                break
+            for p in paths:
+                remove(p)
+            freed += size
+        gb = 1024**3
+        print(
+            f"homerunner-build-cache: {total / gb:.1f} GiB over the {max_gb} GiB limit; "
+            f"evicted {freed / gb:.1f} GiB of least recently used build output",
+            file=sys.stderr,
+        )
+        if freed < goal:
+            print("homerunner-build-cache: nothing left to evict; keeping the rest", file=sys.stderr)
+    tmp = TRIM_STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"checked_at": time.time(), "bytes": total - freed}, f)
+    os.replace(tmp, TRIM_STATE)
+    return freed
+
+
 def save():
     try:
         with open(PENDING) as f:
@@ -120,6 +299,14 @@ def main():
         if sys.argv[1:2] != ["--save"]:
             print("homerunner-build-cache: no HOMERUNNER_BUILD_CACHE here; building from scratch")
         return 0
+    if sys.argv[1:2] == ["--trim"]:
+        # The entrypoint already holds the lock for us (inherited fd), so no locking here.
+        try:
+            trim(float(sys.argv[2]), force="--force" in sys.argv[3:])
+        except Exception as e:  # a trim must never keep the runner from starting
+            print(f"homerunner-build-cache: trim failed ({e})", file=sys.stderr)
+        return 0
+    _lock = lock_cache()  # held until exit
     if sys.argv[1:2] == ["--save"]:
         try:
             save()

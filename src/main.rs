@@ -579,6 +579,21 @@ async fn status(cfg: config::Config) -> Result<()> {
             suffix
         );
     }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    for r in data["draining"].as_array().into_iter().flatten() {
+        let since = r["draining_since"]
+            .as_f64()
+            .map(|t| format!(" for {:.0}s", now - t))
+            .unwrap_or_default();
+        println!(
+            "  {}  draining{since} (holds no slot)  {}",
+            r["name"].as_str().unwrap_or("?"),
+            r["job"]["job_name"].as_str().unwrap_or(""),
+        );
+    }
     if let Some(degraded) = data["degraded"].as_object() {
         for (name, reason) in degraded {
             println!("DEGRADED {name}: {}", reason.as_str().unwrap_or("?"));

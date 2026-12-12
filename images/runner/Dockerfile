@@ -168,6 +168,20 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libde265-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# llmd: hb-subset's build script runs bindgen (libclang); its C ABI test runs under valgrind;
+# its wasm tests compare pixels through ImageMagick and poppler. mold is a faster linker any
+# Rust repo can opt into. Baked so those jobs skip an apt-get update each (19-204s here).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libclang-dev valgrind imagemagick poppler-utils mold \
+    && rm -rf /var/lib/apt/lists/*
+
+# The wasm32 standard library for every baked toolchain (llmd's wasm binding), so a
+# rust-toolchain.toml that lists the target doesn't download it per job.
+USER runner
+RUN set -eux; set -- ${RUST_TOOLCHAINS}; \
+    for toolchain in "$@"; do rustup target add --toolchain "$toolchain" wasm32-unknown-unknown; done
+USER root
+
 # Mesa's GL and Vulkan drivers, for repos with `gpu = true`: homerunner passes the
 # host's /dev/dri and the entrypoint gives `runner` its groups, so Chromium's ANGLE
 # renders WebGL on the GPU instead of SwiftShader (tactics' smoke suite: 2-3x faster).

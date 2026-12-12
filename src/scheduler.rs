@@ -145,6 +145,18 @@ impl RunnerInfo {
         }
     }
 
+    /// The job is over (the runner printed its result): an ephemeral runner
+    /// only shuts down from here, which under I/O load has taken minutes, so
+    /// it gives up its slot now. Its cache lane stays taken until it exits.
+    fn finish_job(&mut self) -> bool {
+        if self.state != RunnerState::Busy {
+            return false;
+        }
+        self.state = RunnerState::Draining;
+        self.draining_since = Some(now());
+        true
+    }
+
     /// A cache lane stays taken until the container that mounts it is gone:
     /// two inner dockerds must never share a volume.
     fn holds_cache_slot(&self) -> bool {
@@ -1299,6 +1311,7 @@ async fn watch_logs(
     while let Some(line) = lines.recv().await {
         let mut became_busy = false;
         let mut concluded: Option<(i64, String)> = None;
+        let mut released: Option<RepoConfig> = None;
         {
             let mut runners = app.runners.lock().unwrap();
             let Some(info) = runners.get_mut(&name) else {
@@ -1328,8 +1341,16 @@ async fn watch_logs(
                         concluded = Some((job_id, conclusion.clone()));
                     }
                     app.log("info", "job", &format!("{name} job result: {conclusion}"));
+                    if info.finish_job() {
+                        released = Some(info.repo_cfg.clone());
+                    }
                 }
             }
+        }
+        if let Some(repo_cfg) = released {
+            app.update_caffeinate();
+            let app = app.clone();
+            tokio::spawn(async move { top_up(&app, &repo_cfg).await });
         }
         if became_busy {
             app.touch_job(&app.runners.lock().unwrap()[&name].repo_cfg.repo.clone());
@@ -1491,6 +1512,16 @@ fn decay_candidates(
     out
 }
 
+/// How long a draining runner's container may take to exit.
+const DRAIN_TIMEOUT_S: f64 = 600.0;
+
+fn drain_overdue(r: &RunnerInfo, ts: f64) -> bool {
+    r.state == RunnerState::Draining
+        && !r.exited
+        && r.draining_since
+            .is_some_and(|since| ts - since > DRAIN_TIMEOUT_S)
+}
+
 /// Local timers: wedged-job kill + daily runner-release staleness note.
 async fn watchdog(app: Arc<App>) {
     let mut last_release_check = 0f64;
@@ -1562,6 +1593,24 @@ async fn watchdog(app: Arc<App>) {
             })
             .map(|(n, r)| (n.clone(), r.repo_cfg.runtime, r.container_id.clone()))
             .collect();
+        // A runner whose job ended but whose container never exits would
+        // otherwise hold its cache lane forever.
+        let stuck_draining: Vec<(String, crate::config::RuntimeKind, String)> = app
+            .runners
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| drain_overdue(r, ts))
+            .map(|(n, r)| (n.clone(), r.repo_cfg.runtime, r.container_id.clone()))
+            .collect();
+        for (name, kind, container_id) in stuck_draining {
+            app.log(
+                "warn",
+                "watchdog",
+                &format!("{name} still running {DRAIN_TIMEOUT_S:.0}s after its job ended; killing"),
+            );
+            kind.kill(&container_id).await;
+        }
         for (name, kind, container_id) in stuck {
             app.log(
                 "error",

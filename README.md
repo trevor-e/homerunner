@@ -204,9 +204,10 @@ metadata, event, cache, and service-log retention are all bounded in config.
   nothing ever polls. When `max_total_runners` is what stops a burst, the
   poll stops idle listeners of repos with nothing queued (never below their
   `reserved`) to make room. A runner stops counting against any cap the
-  moment its container exits: copying its logs, snapshotting a failed
-  workspace, removing the container and cleanup all happen off the slot
-  (`homerunner status` lists them as draining).
+  moment its job ends: the container's shutdown, copying its logs,
+  snapshotting a failed workspace, removing the container and cleanup all
+  happen off the slot (`homerunner status` lists them as draining). Its
+  cache lane is reused once the container has exited.
 - The supervisor itself is a small Rust process that mostly sleeps, and
   `install` registers it as a launchd *Background* process so it yields
   CPU/IO to whatever else the machine does. What a job costs is up to the

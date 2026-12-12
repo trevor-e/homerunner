@@ -450,3 +450,41 @@ fn preemption_never_undercuts_a_reserved_floor() {
         2
     );
 }
+
+#[test]
+fn a_finished_job_frees_its_slot_before_the_container_exits() {
+    let rc = cached_repo("owner/project", 2);
+    let app = app(vec![rc.clone()], 2);
+    assert!(app.reserve_runner("a".into(), starting(&rc)));
+    assert!(app.reserve_runner("b".into(), starting(&rc)));
+    {
+        let mut runners = app.runners.lock().unwrap();
+        let a = runners.get_mut("a").unwrap();
+        // Only a busy runner finishes a job.
+        assert!(!a.finish_job());
+        a.state = RunnerState::Busy;
+        assert!(a.finish_job());
+        assert_eq!(a.state, RunnerState::Draining);
+        assert!(!a.finish_job(), "finishing twice is a no-op");
+    }
+    // The slot is free, but the container still mounts lane 0.
+    assert_eq!(app.live_count(None), 1);
+    assert!(!app.reserve_runner("c".into(), starting(&rc)));
+    app.release_slot("a", true);
+    assert!(app.reserve_runner("c".into(), starting(&rc)));
+}
+
+#[test]
+fn a_draining_container_that_never_exits_is_overdue() {
+    let rc = repo("owner/project", 0, 2);
+    let ts = now();
+    let mut info = listener(&rc, ts - 3600.0);
+    info.state = RunnerState::Draining;
+    info.draining_since = Some(ts - DRAIN_TIMEOUT_S - 1.0);
+    assert!(drain_overdue(&info, ts));
+    info.exited = true;
+    assert!(!drain_overdue(&info, ts));
+    info.exited = false;
+    info.draining_since = Some(ts - 30.0);
+    assert!(!drain_overdue(&info, ts));
+}

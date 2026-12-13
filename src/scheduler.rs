@@ -680,7 +680,9 @@ async fn preempt(
             "preempt",
             json!({"runner": name, "repo": victim_repo, "for": repo_cfg.repo}),
         );
-        kind.kill(&container_id).await;
+        // Not awaited: its slot is already free, and under I/O load a
+        // `docker kill` has taken minutes, which stalled every repo's poll.
+        tokio::spawn(async move { kind.kill(&container_id).await });
     }
 }
 
@@ -1663,7 +1665,7 @@ async fn watchdog(app: Arc<App>) {
                 &format!("{name} idle beyond the floor; scaling down"),
             );
             app.emit("decay", json!({"runner": name}));
-            kind.kill(&container_id).await;
+            tokio::spawn(async move { kind.kill(&container_id).await });
         }
         if ts - last_release_check > 86_400.0 {
             last_release_check = ts;

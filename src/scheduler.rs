@@ -528,30 +528,42 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
         if free < want {
             preempt(app, repo_cfg, want - free, &queued).await;
         }
-        app.log(
-            "info",
-            "burst",
-            &format!(
-                "{}: {waiting} queued job(s), starting {want} runner(s)",
-                repo_cfg.repo
-            ),
-        );
-        app.emit(
-            "burst",
-            json!({"repo": repo_cfg.repo, "queued": waiting, "starting": want}),
-        );
         // Reserve now, launch in the background: one slow `docker run` must
         // not hold up the others or the next poll.
+        let mut started = 0;
         for _ in 0..want {
             let Some(name) = reserve_new_runner(app, repo_cfg) else {
                 break;
             };
+            started += 1;
             let app = app.clone();
             let repo_cfg = repo_cfg.clone();
             tokio::spawn(async move {
                 launch_runner(&app, &repo_cfg, name).await;
             });
         }
+        // Fewer than wanted: the global cap after preemption, or every cache
+        // lane still mounted by a container that hasn't exited yet.
+        let held = if started < want {
+            format!(
+                " ({} held back: no free slot or cache lane)",
+                want - started
+            )
+        } else {
+            String::new()
+        };
+        app.log(
+            "info",
+            "burst",
+            &format!(
+                "{}: {waiting} queued job(s), starting {started} runner(s){held}",
+                repo_cfg.repo
+            ),
+        );
+        app.emit(
+            "burst",
+            json!({"repo": repo_cfg.repo, "queued": waiting, "starting": started, "wanted": want}),
+        );
     }
 }
 
@@ -1282,7 +1294,7 @@ async fn watch_exit(
         app.log(
             "info",
             "reap",
-            &format!("{name} finished its job (exit {code}; teardown {teardown_s:.0}s after its slot was released)"),
+            &format!("{name} finished its job (exit {code}; {teardown_s:.0}s from container exit to reap)"),
         );
     } else {
         if !info.decaying {

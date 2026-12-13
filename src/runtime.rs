@@ -60,7 +60,13 @@ pub struct SpawnSpec<'a> {
     pub cpus: Option<f64>,
     pub memory_gb: Option<u64>,
     pub gpu: bool,
+    /// The inner Docker's data on a tmpfs of this many GiB instead of on disk (0 = disk).
+    pub docker_tmpfs_gb: u64,
 }
+
+/// Where the slot's volume is mounted when the inner Docker's data is on a tmpfs. With
+/// it on disk, the volume is the inner Docker's /var/lib/docker itself.
+pub const SLOT_DIR: &str = "/var/lib/homerunner-slot";
 
 async fn run(argv: &[&str]) -> Result<String> {
     let out = Command::new(argv[0])
@@ -158,6 +164,12 @@ impl RuntimeKind {
     }
 
     pub async fn spawn(self, spec: &SpawnSpec<'_>) -> Result<String> {
+        let argv = self.spawn_argv(spec);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        Ok(run(&refs).await?.trim().to_string())
+    }
+
+    fn spawn_argv(self, spec: &SpawnSpec<'_>) -> Vec<String> {
         let managed = format!("{MANAGED_LABEL}=true");
         let repo = format!("{REPO_LABEL}={}", spec.repo);
         let runner = format!("{RUNNER_LABEL}={}", spec.runner_name);
@@ -205,16 +217,35 @@ impl RuntimeKind {
         for (volume, mount) in CACHE_VOLUMES {
             argv.extend(["-v".into(), format!("{volume}:{mount}")]);
         }
+        let in_memory = self == RuntimeKind::Docker && spec.docker_tmpfs_gb > 0;
+        if in_memory {
+            // Service containers are created and removed on every job. On disk each
+            // create and remove waits on a filesystem sync, which takes minutes while
+            // builds keep the disk busy; in memory it takes seconds. Images come
+            // from the registry mirror each job. The pages count against --memory.
+            argv.extend([
+                "--tmpfs".into(),
+                format!(
+                    "/var/lib/docker:rw,exec,dev,suid,size={}g",
+                    spec.docker_tmpfs_gb
+                ),
+            ]);
+        }
         if let Some(volume) = spec.docker_cache_volume {
+            let target = if in_memory {
+                SLOT_DIR
+            } else {
+                "/var/lib/docker"
+            };
             argv.extend([
                 "--mount".into(),
-                format!("type=volume,source={volume},target=/var/lib/docker"),
+                format!("type=volume,source={volume},target={target}"),
+                "-e".into(),
+                format!("HOMERUNNER_SLOT_DIR={target}"),
             ]);
         }
         argv.push(spec.image.into());
-
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        Ok(run(&refs).await?.trim().to_string())
+        argv
     }
 
     pub async fn wait(self, container_id: &str) -> i64 {
@@ -541,6 +572,64 @@ mod tests {
     fn invalid_memory_values_are_zero() {
         assert_eq!(parse_mem_bytes("not-a-size"), 0);
         assert_eq!(parse_mem_bytes(""), 0);
+    }
+
+    fn spec(docker_tmpfs_gb: u64, volume: Option<&'static str>) -> SpawnSpec<'static> {
+        SpawnSpec {
+            runner_name: "hr-o-p-1",
+            repo: "o/p",
+            image: "homerunner-runner:local",
+            jit_config: "jit",
+            registry_mirror: Some("http://mirror"),
+            docker_cache_volume: volume,
+            docker_cache_slot: volume.map(|_| 0),
+            build_cache_max_gb: 25,
+            cpus: None,
+            memory_gb: Some(16),
+            gpu: false,
+            docker_tmpfs_gb,
+        }
+    }
+
+    fn arg_after<'a>(argv: &'a [String], flag: &str) -> Vec<&'a str> {
+        argv.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn in_memory_inner_docker_moves_the_slot_volume_aside() {
+        let argv = RuntimeKind::Docker.spawn_argv(&spec(4, Some("homerunner-docker-o-p-0")));
+        assert_eq!(
+            arg_after(&argv, "--tmpfs"),
+            ["/var/lib/docker:rw,exec,dev,suid,size=4g"]
+        );
+        assert_eq!(
+            arg_after(&argv, "--mount"),
+            ["type=volume,source=homerunner-docker-o-p-0,target=/var/lib/homerunner-slot"]
+        );
+        assert!(arg_after(&argv, "-e").contains(&"HOMERUNNER_SLOT_DIR=/var/lib/homerunner-slot"));
+        assert_eq!(argv.last().unwrap(), "homerunner-runner:local");
+    }
+
+    #[test]
+    fn in_memory_inner_docker_needs_no_slot_volume() {
+        let argv = RuntimeKind::Docker.spawn_argv(&spec(4, None));
+        assert_eq!(arg_after(&argv, "--tmpfs").len(), 1);
+        assert!(arg_after(&argv, "--mount").is_empty());
+        assert!(!argv.iter().any(|a| a.starts_with("HOMERUNNER_SLOT_DIR=")));
+    }
+
+    #[test]
+    fn on_disk_inner_docker_keeps_the_slot_volume_at_var_lib_docker() {
+        let argv = RuntimeKind::Docker.spawn_argv(&spec(0, Some("homerunner-docker-o-p-0")));
+        assert!(arg_after(&argv, "--tmpfs").is_empty());
+        assert_eq!(
+            arg_after(&argv, "--mount"),
+            ["type=volume,source=homerunner-docker-o-p-0,target=/var/lib/docker"]
+        );
+        assert!(arg_after(&argv, "-e").contains(&"HOMERUNNER_SLOT_DIR=/var/lib/docker"));
     }
 
     #[test]

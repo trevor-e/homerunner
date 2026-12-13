@@ -149,8 +149,10 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
 - The dashboard at [http://127.0.0.1:4123](http://127.0.0.1:4123) shows live
   capacity, runners, job history, analytics, retained logs, and global search.
 - Failed Docker jobs can keep their workspace as a local image
-  (`keep_failed_workspaces`, default 2). `homerunner exec` opens it and
-  `homerunner gc --dry-run` previews cleanup.
+  (`keep_failed_workspaces`, default 0, so off). `homerunner exec` opens it and
+  `homerunner gc --dry-run` previews cleanup. A workspace is often several GB,
+  so it is not kept while the disk is busy (more than 10% of the last 10 s with
+  every task stalled on I/O): committing it then takes ten minutes or more.
 - Optional `[[monitors]]` rules flag slow, repeatedly failing, OOM-killed, or
   regex-matching jobs. Rules can retain the matched workspace; see
   `config.example.toml`.
@@ -163,9 +165,21 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   and adds `runner` to the groups that own its render nodes. The image carries
   Mesa's GL and Vulkan drivers, so Chromium can render WebGL on the GPU with
   `--use-angle=vulkan` (or `gl-egl`) instead of SwiftShader. Off by default.
-- `docker_layer_cache = true` keeps build layers in an isolated volume per repo
-  concurrency slot. Containers and networks are still cleared between jobs.
-  Only enable it where jobs are allowed to reuse one another's build layers.
+- The inner Docker that runs a job's service containers keeps its data
+  (`/var/lib/docker`: images, containers) on a tmpfs of at most
+  `docker_tmpfs_gb` (default 4). On disk, creating or removing a service
+  container waits on a filesystem sync, which takes minutes while builds keep
+  the disk busy; in memory it takes seconds. Images come from
+  `registry_mirror` on each job (Postgres and Redis take about 0.55 GiB). The
+  pages count against the runner's `memory_gb`, and the host's MemAvailable
+  leaves them out (they can't be reclaimed), so `min_available_memory_gb` sees
+  them. `docker_tmpfs_gb = 0` puts the data back on disk.
+- `docker_layer_cache = true` gives each repo concurrency slot a persistent
+  volume, at `/var/lib/homerunner-slot`, for its build cache (below). With
+  `docker_tmpfs_gb = 0` the volume is the inner Docker's `/var/lib/docker`
+  instead and also keeps pulled images and build layers; containers and
+  networks are still cleared between jobs. Only enable it where jobs are
+  allowed to reuse one another's build output.
 - Cargo's downloads (registry, git dependencies, the RustSec database for
   `cargo audit`) live in `~/.cache/cargo` on the shared cache volume,
   bind-mounted into `CARGO_HOME`. Cargo's own file locks span the containers, and its

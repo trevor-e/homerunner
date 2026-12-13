@@ -803,12 +803,17 @@ async fn adopt_orphans(app: &Arc<App>) {
                     );
                 }
                 _ => {
-                    kind.remove(&mc.container_id).await;
-                    app.log(
-                        "info",
-                        "recover",
-                        &format!("reaped stale container {}", mc.runner_name),
-                    );
+                    // In the background: under I/O load a `docker rm` has taken
+                    // minutes, and startup (all scheduling) used to wait for it.
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        kind.remove(&mc.container_id).await;
+                        app.log(
+                            "info",
+                            "recover",
+                            &format!("reaped stale container {}", mc.runner_name),
+                        );
+                    });
                 }
             }
         }

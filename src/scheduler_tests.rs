@@ -23,6 +23,7 @@ fn warm_repo(name: &str, reserved: u32, warm: u32, warm_for_min: u64, max: u32) 
         cpus: None,
         memory_gb: None,
         gpu: false,
+        docker_tmpfs_gb: 0,
     }
 }
 
@@ -302,6 +303,16 @@ fn reads_mem_available_from_meminfo() {
     );
     assert_eq!(
         crate::scheduler::parse_mem_available_gb("MemTotal: 1 kB\n"),
+        None
+    );
+}
+
+#[test]
+fn reads_full_io_stall_from_pressure_file() {
+    let psi = "some avg10=91.95 avg60=78.31 avg300=57.22 total=21995849370\nfull avg10=46.22 avg60=38.59 avg300=40.96 total=15496818236\n";
+    assert_eq!(crate::scheduler::parse_io_full_avg10(psi), Some(46.22));
+    assert_eq!(
+        crate::scheduler::parse_io_full_avg10("some avg10=1.00 avg60=0 avg300=0 total=1\n"),
         None
     );
 }

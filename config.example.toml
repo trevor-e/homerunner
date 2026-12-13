@@ -8,7 +8,7 @@ data_dir = "~/.local/share/homerunner"
 keep_job_logs = 100            # newest captured job directories
 # job_logs_max_age_days = 30   # optional additional age limit
 # job_logs_max_mb = 1024       # optional aggregate size limit
-keep_failed_workspaces = 2     # newest failed-job Docker snapshots
+keep_failed_workspaces = 0     # newest failed-job Docker snapshots (skipped while the disk is busy)
 # failed_workspaces_max_age_days = 14
 # failed_workspaces_max_mb = 4096
 job_history_days = 365         # only artifact-free completed jobs are pruned
@@ -39,7 +39,8 @@ max = 2                        # burst ceiling; queued jobs scale the pool up to
 job_timeout_min = 120          # kill + respawn a wedged busy runner
 caffeinate = true              # keep the Mac awake while a job is running
 # registry_mirror = "http://host.docker.internal:5001"
-docker_layer_cache = false     # opt in: persistent /var/lib/docker, isolated per repo + slot
+docker_layer_cache = false     # opt in: a persistent volume per repo + slot, for its build cache
+# docker_tmpfs_gb = 4           # inner Docker's data (service images, containers) in memory, GiB cap; 0 = on disk
 # cpus = 8                     # docker --cpus per runner container (job + its services); unset = no cap
 # memory_gb = 16                # docker --memory per runner container, GiB; unset = no cap
 # gpu = false                   # pass the host's /dev/dri; jobs get Mesa GL/Vulkan (Docker on Linux)

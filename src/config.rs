@@ -20,6 +20,10 @@ impl RuntimeKind {
     }
 }
 
+/// Postgres 17 and Redis 7 (alpine) take 0.55 GiB there, compressed layers and unpacked;
+/// this leaves room for larger images.
+const DEFAULT_DOCKER_TMPFS_GB: u64 = 4;
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct RepoDefaults {
     runtime: Option<RuntimeKind>,
@@ -36,6 +40,7 @@ struct RepoDefaults {
     cpus: Option<f64>,
     memory_gb: Option<u64>,
     gpu: Option<bool>,
+    docker_tmpfs_gb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -142,7 +147,8 @@ pub struct RepoConfig {
     pub job_timeout_min: u64,
     pub caffeinate: bool,
     pub registry_mirror: Option<String>,
-    /// Reuse an isolated inner-Docker data volume for each concurrency slot.
+    /// Give each concurrency slot a persistent volume: it holds the slot's build
+    /// cache, and with `docker_tmpfs_gb = 0` the inner Docker's images too.
     pub docker_layer_cache: bool,
     /// Docker `--cpus` for each runner container (its jobs and their service
     /// containers share it). None = no limit.
@@ -153,6 +159,11 @@ pub struct RepoConfig {
     /// Mesa's GL and Vulkan drivers, and the entrypoint adds `runner` to the nodes'
     /// groups. Docker on Linux only.
     pub gpu: bool,
+    /// Keep the inner Docker's data (service images and containers) on a tmpfs of at
+    /// most this many GiB rather than on disk, so creating and removing service
+    /// containers never waits on the disk. The pages count against `memory_gb`.
+    /// 0 = on disk (the slot volume, or an anonymous volume). Docker only.
+    pub docker_tmpfs_gb: u64,
 }
 
 impl RepoConfig {
@@ -267,6 +278,13 @@ pub fn load(path: &Path) -> Result<Config> {
             cpus: o.cpus.or(d.cpus),
             memory_gb: o.memory_gb.or(d.memory_gb),
             gpu: o.gpu.or(d.gpu).unwrap_or(false),
+            docker_tmpfs_gb: o.docker_tmpfs_gb.or(d.docker_tmpfs_gb).unwrap_or(
+                if o.runtime.or(d.runtime).unwrap_or(RuntimeKind::Docker) == RuntimeKind::Docker {
+                    DEFAULT_DOCKER_TMPFS_GB
+                } else {
+                    0
+                },
+            ),
         });
     }
     if repos.is_empty() {
@@ -303,6 +321,18 @@ pub fn load(path: &Path) -> Result<Config> {
         }
         if rc.memory_gb == Some(0) {
             bail!("repo {}: memory_gb must be at least 1", rc.repo);
+        }
+        if rc.docker_tmpfs_gb > 0
+            && rc
+                .memory_gb
+                .is_some_and(|memory| rc.docker_tmpfs_gb >= memory)
+        {
+            bail!(
+                "repo {}: docker_tmpfs_gb ({}) must be below memory_gb ({}), which it counts against",
+                rc.repo,
+                rc.docker_tmpfs_gb,
+                rc.memory_gb.unwrap_or_default()
+            );
         }
         if rc.docker_layer_cache && rc.runtime != RuntimeKind::Docker {
             bail!(
@@ -381,7 +411,7 @@ pub fn load(path: &Path) -> Result<Config> {
     Ok(Config {
         dashboard_port: raw.supervisor.dashboard_port.unwrap_or(4123),
         max_total_runners: raw.supervisor.max_total_runners.unwrap_or(4),
-        keep_failed_workspaces: raw.supervisor.keep_failed_workspaces.unwrap_or(2),
+        keep_failed_workspaces: raw.supervisor.keep_failed_workspaces.unwrap_or(0),
         failed_workspaces_max_age_days: raw.supervisor.failed_workspaces_max_age_days,
         failed_workspaces_max_bytes: raw
             .supervisor
@@ -552,7 +582,7 @@ image = "runner:custom"
         let config = load(&path).unwrap();
         assert_eq!(config.dashboard_port, 4123);
         assert_eq!(config.max_total_runners, 4);
-        assert_eq!(config.keep_failed_workspaces, 2);
+        assert_eq!(config.keep_failed_workspaces, 0);
         assert_eq!(config.failed_workspaces_max_age_days, None);
         assert_eq!(config.failed_workspaces_max_bytes, None);
         assert_eq!(config.keep_job_logs, 100);
@@ -686,6 +716,34 @@ retain_workspace = true
     }
 
     #[test]
+    fn inner_docker_is_in_memory_by_default_and_must_fit_the_memory_cap() {
+        let dir = TempDir::new("config-tmpfs");
+        let path = dir.path().join("config.toml");
+        let write = |body: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[supervisor]\ndata_dir = \"{}\"\n{body}",
+                    toml_path(dir.path())
+                ),
+            )
+            .unwrap()
+        };
+        write("[[repos]]\nrepo = \"o/docker\"\n[[repos]]\nrepo = \"o/off\"\ndocker_tmpfs_gb = 0\n[[repos]]\nrepo = \"o/mac\"\nruntime = \"apple-container\"\n");
+        let config = load(&path).unwrap();
+        assert_eq!(config.repos[0].docker_tmpfs_gb, 4);
+        assert_eq!(config.repos[1].docker_tmpfs_gb, 0);
+        assert_eq!(config.repos[2].docker_tmpfs_gb, 0);
+
+        write("[defaults]\nmemory_gb = 4\n[[repos]]\nrepo = \"o/small\"\n");
+        let error = load(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("docker_tmpfs_gb (4) must be below memory_gb (4)"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn docker_layer_cache_is_opt_in_and_docker_only() {
         let dir = TempDir::new("config-docker-cache");
         let data_dir = dir.path().join("data");
@@ -729,6 +787,7 @@ retain_workspace = true
             cpus: None,
             memory_gb: None,
             gpu: false,
+            docker_tmpfs_gb: 0,
         };
         assert_eq!(repo.slug(), "owner-project");
     }

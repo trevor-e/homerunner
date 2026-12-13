@@ -374,6 +374,7 @@ mod tests {
             cpus: None,
             memory_gb: None,
             gpu: false,
+            docker_tmpfs_gb: 0,
         }
     }
 

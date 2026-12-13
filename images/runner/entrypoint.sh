@@ -25,9 +25,10 @@ if ! docker info >/dev/null 2>&1; then
   echo "WARNING: inner dockerd failed to start; services: blocks will fail" >&2
   tail -n 20 /var/log/dockerd.log >&2 || true
 else
-  # A persistent layer-cache volume may contain runtime objects from the
-  # previous job. Keep images/build layers, but never carry containers,
-  # networks, or volumes (which may hold services and job data) across jobs.
+  # On disk (HOMERUNNER_SLOT_DIR=/var/lib/docker) the slot volume may hold the
+  # previous job's runtime objects. Keep images/build layers, but never carry
+  # containers, networks, or volumes (services and job data) across jobs. On a
+  # tmpfs there is nothing here and these return at once.
   docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
   docker volume prune -f >/dev/null 2>&1 || true
   docker network prune -f >/dev/null 2>&1 || true
@@ -45,13 +46,17 @@ install -d -o runner -g runner /home/runner/.cache/cargo \
 mount --bind /home/runner/.cache/cargo/registry /home/runner/.cargo/registry
 mount --bind /home/runner/.cache/cargo/git /home/runner/.cargo/git
 
-# The slot's build cache: a directory in its persistent Docker volume, bind-mounted
-# where jobs can write it, for `homerunner-build-cache`. Kept under
-# HOMERUNNER_BUILD_CACHE_MAX_GB by evicting its least recently used build output
-# (never by starting it over); the volume itself goes after
-# docker_cache_max_age_days unused.
-if [ -n "${HOMERUNNER_CACHE_SLOT:-}" ] && mountpoint -q /var/lib/docker; then
-  build=/var/lib/docker/homerunner-build
+# The slot's persistent volume, at HOMERUNNER_SLOT_DIR: /var/lib/homerunner-slot
+# when the inner Docker's data is on a tmpfs (docker_tmpfs_gb), or /var/lib/docker
+# itself when it is on disk (and in images run by an older homerunner).
+slot_dir=${HOMERUNNER_SLOT_DIR:-/var/lib/docker}
+
+# The slot's build cache: a directory in that volume, bind-mounted where jobs can
+# write it, for `homerunner-build-cache`. Kept under HOMERUNNER_BUILD_CACHE_MAX_GB
+# by evicting its least recently used build output (never by starting it over);
+# the volume itself goes after docker_cache_max_age_days unused.
+if [ -n "${HOMERUNNER_CACHE_SLOT:-}" ] && mountpoint -q "$slot_dir"; then
+  build=$slot_dir/homerunner-build
   install -d -o runner -g runner "$build" /home/runner/.build-cache
   mount --bind "$build" /home/runner/.build-cache
   export HOMERUNNER_BUILD_CACHE=/home/runner/.build-cache
@@ -64,6 +69,19 @@ if [ -n "${HOMERUNNER_CACHE_SLOT:-}" ] && mountpoint -q /var/lib/docker; then
   flock 9
   homerunner-build-cache --trim "${HOMERUNNER_BUILD_CACHE_MAX_GB:-25}" &
   exec 9>&-
+  # A volume that was this slot's /var/lib/docker before the inner Docker moved
+  # to a tmpfs still holds its old images and containers. They are never read
+  # again; delete them once, in the background, keeping the build cache.
+  if [ "$slot_dir" != /var/lib/docker ]; then
+    old=()
+    for entry in buildkit containerd containers engine-id image network overlay2 \
+        plugins rootfs runtimes swarm tmp trust volumes; do
+      [ -e "$slot_dir/$entry" ] && old+=("$slot_dir/$entry")
+    done
+    if [ ${#old[@]} -gt 0 ]; then
+      nice -n 19 ionice -c 3 rm -rf "${old[@]}" &
+    fi
+  fi
 fi
 
 if [ -z "${HOMERUNNER_JIT_CONFIG:-}" ]; then

@@ -904,6 +904,24 @@ fn host_memory_available_gb() -> Option<f64> {
     parse_mem_available_gb(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
+/// Above this share of the last 10 s with every task stalled on I/O (PSI "full
+/// avg10"), a failed job's workspace is not kept: committing a workspace of several
+/// GB then holds the draining runner, and the disk, for ten minutes or more.
+const SNAPSHOT_MAX_IO_FULL_PCT: f64 = 10.0;
+
+/// The host's PSI "full avg10" for I/O (None off Linux).
+fn io_full_avg10_pct() -> Option<f64> {
+    parse_io_full_avg10(&std::fs::read_to_string("/proc/pressure/io").ok()?)
+}
+
+pub(crate) fn parse_io_full_avg10(psi: &str) -> Option<f64> {
+    let line = psi.lines().find(|l| l.starts_with("full "))?;
+    let field = line
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("avg10="))?;
+    field.parse().ok()
+}
+
 pub(crate) fn parse_mem_available_gb(meminfo: &str) -> Option<f64> {
     let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -972,6 +990,7 @@ async fn launch_runner(app: &Arc<App>, repo_cfg: &RepoConfig, name: String) -> b
                 cpus: repo_cfg.cpus,
                 memory_gb: repo_cfg.memory_gb,
                 gpu: repo_cfg.gpu,
+                docker_tmpfs_gb: repo_cfg.docker_tmpfs_gb,
             })
             .await?;
         anyhow::Ok((gh_id, container_id))
@@ -1195,7 +1214,22 @@ async fn watch_exit(
         let _ = std::fs::write(dir.join("meta.json"), meta.to_string());
 
         let failed = info.job["conclusion"].as_str() == Some("failure");
-        if (failed || retain_for_monitor) && app.config.keep_failed_workspaces > 0 {
+        let wants_snapshot =
+            (failed || retain_for_monitor) && app.config.keep_failed_workspaces > 0;
+        let io_stall = wants_snapshot
+            .then(io_full_avg10_pct)
+            .flatten()
+            .filter(|pct| *pct >= SNAPSHOT_MAX_IO_FULL_PCT);
+        if let Some(pct) = io_stall {
+            app.log(
+                "info",
+                "keep",
+                &format!(
+                    "not keeping {name}'s workspace: the disk is busy ({pct:.0}% of the last 10s fully stalled on I/O)"
+                ),
+            );
+        }
+        if wants_snapshot && io_stall.is_none() {
             let tag = format!("homerunner-kept:{key}");
             match kind.commit_image(&container_id, &tag).await {
                 Ok(()) => {

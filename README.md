@@ -188,7 +188,9 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   `$HOMERUNNER_BUILD_CACHE`. After checkout, `homerunner-build-cache DIR...`
   links each `DIR/target` into it and gives every tracked file whose content
   is unchanged since the slot's previous job that job's mtime, so cargo
-  rebuilds only what changed, as after a `git checkout` on a laptop. A
+  rebuilds only what changed, as after a `git checkout` on a laptop. Tracked
+  directories whose git tree is unchanged keep their mtimes too, so a build
+  script with `rerun-if-changed=<dir>` doesn't rerun every job. A
   job-completed hook records the mtimes; a job that dies first leaves none,
   and the next one rebuilds the workspace. Past `build_cache_max_gb`
   (default 25) a runner's start trims the cache in the background, evicting

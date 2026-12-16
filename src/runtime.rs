@@ -7,9 +7,57 @@
 use crate::config::RuntimeKind;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
+
+/// Runtime operations that write to the host's disk (create, remove, commit) still in
+/// flight, by id: what and since when. When the disk stalls, dockerd blocks in them
+/// for many minutes; the oldest one's age is how the scheduler notices.
+static IN_FLIGHT: LazyLock<Mutex<HashMap<u64, (String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_OP: AtomicU64 = AtomicU64::new(0);
+
+/// Removals and workspace commits go one at a time. Each unlinks or copies a whole
+/// container's writable layer (a checkout, node_modules, tool caches); several at
+/// once, as when a burst of jobs ends together, queue the disk's writeback behind
+/// them and stall everything else on it, dockerd's own creates included.
+static TEARDOWN: Semaphore = Semaphore::const_new(1);
+
+/// One `docker rm` attempt's limit. A stalled dockerd keeps working on the removal
+/// after the CLI gives up; the next attempt finds it done or still in progress.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(180);
+const REMOVE_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(90)];
+
+struct InFlight(u64);
+
+impl InFlight {
+    fn start(what: String) -> Self {
+        let id = NEXT_OP.fetch_add(1, Ordering::Relaxed);
+        IN_FLIGHT.lock().unwrap().insert(id, (what, Instant::now()));
+        Self(id)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// The longest-running runtime operation still in flight: (what, for how long).
+pub fn oldest_in_flight() -> Option<(String, Duration)> {
+    IN_FLIGHT
+        .lock()
+        .unwrap()
+        .values()
+        .min_by_key(|(_, since)| *since)
+        .map(|(what, since)| (what.clone(), since.elapsed()))
+}
 
 pub const MANAGED_LABEL: &str = "homerunner.managed";
 pub const REPO_LABEL: &str = "homerunner.repo";
@@ -98,6 +146,28 @@ fn parse_mem_bytes(s: &str) -> u64 {
     (value * mult) as u64
 }
 
+async fn remove_once(argv: &[&str]) -> Result<()> {
+    let output = Command::new(argv[0])
+        .args(&argv[1..])
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(REMOVE_TIMEOUT, output).await {
+        Ok(out) => out.with_context(|| format!("failed to exec {}", argv[0]))?,
+        Err(_) => bail!(
+            "{} {} timed out after {}s",
+            argv[0],
+            argv[1],
+            REMOVE_TIMEOUT.as_secs()
+        ),
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() || stderr.contains("No such container") || stderr.contains("not found")
+    {
+        return Ok(());
+    }
+    bail!("{} {} failed: {}", argv[0], argv[1], stderr.trim())
+}
+
 async fn run_unchecked(argv: &[&str]) {
     let _ = Command::new(argv[0]).args(&argv[1..]).output().await;
 }
@@ -166,6 +236,9 @@ impl RuntimeKind {
     pub async fn spawn(self, spec: &SpawnSpec<'_>) -> Result<String> {
         let argv = self.spawn_argv(spec);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        // No timeout: a create the CLI gave up on can still finish inside dockerd and
+        // start a runner with a live JIT config that nothing here tracks.
+        let _op = InFlight::start(format!("create {}", spec.runner_name));
         Ok(run(&refs).await?.trim().to_string())
     }
 
@@ -396,6 +469,8 @@ impl RuntimeKind {
     pub async fn commit_image(self, container_id: &str, tag: &str) -> Result<()> {
         match self {
             RuntimeKind::Docker => {
+                let _turn = TEARDOWN.acquire().await?;
+                let _op = InFlight::start(format!("commit {tag}"));
                 run(&[
                     "docker",
                     "commit",
@@ -543,12 +618,26 @@ impl RuntimeKind {
         run_unchecked(&[self.cli(), "kill", container_id]).await;
     }
 
-    pub async fn remove(self, container_id: &str) {
-        match self {
+    /// Remove a container, one removal at a time (TEARDOWN), each attempt bounded by
+    /// REMOVE_TIMEOUT and retried after REMOVE_RETRY_DELAYS. A container that is
+    /// already gone counts as removed.
+    pub async fn remove(self, container_id: &str) -> Result<()> {
+        let argv: &[&str] = match self {
             // -v: drop the anonymous /var/lib/docker volume from the inner daemon.
-            RuntimeKind::Docker => run_unchecked(&["docker", "rm", "-f", "-v", container_id]).await,
-            RuntimeKind::AppleContainer => {
-                run_unchecked(&["container", "rm", "-f", container_id]).await
+            RuntimeKind::Docker => &["docker", "rm", "-f", "-v", container_id],
+            RuntimeKind::AppleContainer => &["container", "rm", "-f", container_id],
+        };
+        let mut delays = REMOVE_RETRY_DELAYS.iter();
+        loop {
+            let attempt = {
+                let _turn = TEARDOWN.acquire().await?;
+                let _op = InFlight::start(format!("rm {container_id:.12}"));
+                remove_once(argv).await
+            };
+            match (attempt, delays.next()) {
+                (Ok(()), _) => return Ok(()),
+                (Err(error), None) => return Err(error),
+                (Err(_), Some(delay)) => tokio::time::sleep(*delay).await,
             }
         }
     }
@@ -630,6 +719,36 @@ mod tests {
             ["type=volume,source=homerunner-docker-o-p-0,target=/var/lib/docker"]
         );
         assert!(arg_after(&argv, "-e").contains(&"HOMERUNNER_SLOT_DIR=/var/lib/docker"));
+    }
+
+    #[test]
+    fn in_flight_operations_are_tracked_until_dropped() {
+        let listed = || {
+            IN_FLIGHT
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(what, _)| what == "rm test-in-flight")
+        };
+        let op = InFlight::start("rm test-in-flight".into());
+        assert!(listed());
+        assert!(oldest_in_flight().is_some());
+        drop(op);
+        assert!(!listed());
+    }
+
+    #[tokio::test]
+    async fn a_container_already_gone_counts_as_removed() {
+        let gone = [
+            "sh",
+            "-c",
+            "echo 'Error: No such container: abc' >&2; exit 1",
+        ];
+        assert!(remove_once(&gone).await.is_ok());
+        assert!(remove_once(&["true"]).await.is_ok());
+        let busy = ["sh", "-c", "echo 'removal already in progress' >&2; exit 1"];
+        let error = remove_once(&busy).await.unwrap_err().to_string();
+        assert!(error.contains("already in progress"), "{error}");
     }
 
     #[test]

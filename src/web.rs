@@ -482,7 +482,7 @@ mod tests {
                 "job_name": "tests",
             });
             store.job_started(&info, "owner/project", "runner", Some(1.0));
-            store.job_concluded(42, "success");
+            store.job_concluded(42, "success", crate::store::now());
         }
         let response = router(app)
             .oneshot(
@@ -644,7 +644,7 @@ mod tests {
                 "head_branch": "main",
             });
             store.job_started(&info, "owner/project", "runner", Some(1.0));
-            store.job_concluded(77, "failure");
+            store.job_concluded(77, "failure", crate::store::now());
             store.set_job_artifacts(77, capture.to_str(), None, None);
         }
 
@@ -684,7 +684,7 @@ mod tests {
                 "head_branch": "main",
             });
             store.job_started(&info, "owner/project", "runner", Some(1.0));
-            store.job_concluded(88, "success");
+            store.job_concluded(88, "success", crate::store::now());
             store.set_job_artifacts(88, capture.to_str(), None, None);
         }
 

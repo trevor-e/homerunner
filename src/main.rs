@@ -69,6 +69,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Correct journal job end times from GitHub's (rows recorded before the
+    /// journal stamped a job's end at its result line, so analytics overstated
+    /// durations). Rewrites `completed_at` only where GitHub's is earlier.
+    RepairDurations {
+        /// Lookback window such as 7d, 4w, or all
+        #[arg(long, default_value = "30d")]
+        since: String,
+        /// Show what would change without writing the journal
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Captured step logs for a job (id, 'latest', or 'latest-failed')
     Logs { job: Option<String> },
     /// Search retained logs across jobs, with metadata and step filters
@@ -241,6 +252,29 @@ async fn main() -> Result<()> {
             } else {
                 print!("{}", agent::analytics_text(&report));
             }
+            Ok(())
+        }
+        Cmd::RepairDurations { since, dry_run } => {
+            let store = if dry_run {
+                store::Store::open_readonly(&cfg.db_path())?
+            } else {
+                store::Store::open(&cfg.db_path())?
+            };
+            let github = github::GitHub::new(&cfg.auth_source);
+            let fixes = agent::repair_durations(&store, &github, &since, dry_run).await?;
+            for fix in &fixes {
+                println!(
+                    "{}: ends {:.0}s earlier",
+                    fix.job_id,
+                    fix.journal - fix.github
+                );
+            }
+            let verb = if dry_run {
+                "would correct"
+            } else {
+                "corrected"
+            };
+            println!("{verb} {} job end time(s)", fixes.len());
             Ok(())
         }
         Cmd::Logs { job } => {

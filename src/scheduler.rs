@@ -25,6 +25,24 @@ static RUNNING_JOB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Running job: (?<job>.+)$").unwrap());
 static COMPLETED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"completed with result: (?<result>\w+)").unwrap());
+/// The runner's own timestamp on a job line: `2026-12-15 06:23:07Z: Running job: ...`
+/// or `2026-12-15 06:24:43Z: Job ... completed with result: ...`.
+static JOB_LINE_TS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})Z: (?:Running job|Job )").unwrap()
+});
+
+/// A runner's job line can reach us late when dockerd is slow; past this, its own
+/// timestamp is taken for a clock that disagrees with ours, and ignored.
+const LINE_TIME_MAX_LAG_S: f64 = 3_600.0;
+
+/// When a job line was printed: the runner's timestamp on it, else `now` (arrival).
+fn line_time(line: &str, now: f64) -> f64 {
+    JOB_LINE_TS_RE
+        .captures(line)
+        .and_then(|caps| crate::github::parse_utc(&caps["ts"]))
+        .filter(|ts| *ts <= now && now - ts <= LINE_TIME_MAX_LAG_S)
+        .unwrap_or(now)
+}
 
 fn now() -> f64 {
     std::time::SystemTime::now()
@@ -1275,7 +1293,8 @@ async fn watch_exit(
         // The log-line handler can only persist the conclusion if enrichment
         // had already resolved the job id by then; settle it here regardless.
         if let Some(conclusion) = info.job["conclusion"].as_str() {
-            store.job_concluded(id, conclusion);
+            let completed_at = info.job["completed_at"].as_f64().unwrap_or(exited_at);
+            store.job_concluded(id, conclusion, completed_at);
         }
         if peak_mb > 0.0 || oom || cpu_avg_pct.is_some() {
             store.set_job_resources(id, peak_mb, oom, cpu_avg_pct, cpu_peak_pct);
@@ -1287,6 +1306,7 @@ async fn watch_exit(
             name.clone(),
             json!({
                 "conclusion": info.job["conclusion"],
+                "completed_at": info.job["completed_at"].as_f64().unwrap_or(exited_at),
                 "log_dir": log_dir,
                 "kept_image": kept_image,
                 "kept_image_runtime": kept_image.as_ref().map(|_| kind.name()),
@@ -1363,7 +1383,7 @@ async fn watch_logs(
     };
     while let Some(line) = lines.recv().await {
         let mut became_busy = false;
-        let mut concluded: Option<(i64, String)> = None;
+        let mut concluded: Option<(i64, String, f64)> = None;
         let mut released: Option<RepoConfig> = None;
         {
             let mut runners = app.runners.lock().unwrap();
@@ -1376,7 +1396,7 @@ async fn watch_logs(
                 // A draining runner (preempted or exited) never takes a slot back.
                 if info.state == RunnerState::Listening {
                     info.state = RunnerState::Busy;
-                    info.busy_at = Some(now());
+                    info.busy_at = Some(line_time(&line, now()));
                     info.ran_job = true;
                     info.job = json!({"job_name": &caps["job"]});
                     became_busy = true;
@@ -1389,9 +1409,13 @@ async fn watch_logs(
                         "Canceled" => "cancelled".to_string(),
                         other => other.to_lowercase(),
                     };
+                    // Never before the start: both come from the same clock, but a
+                    // fallback to arrival time on one line only could cross them.
+                    let completed_at = line_time(&line, now()).max(info.busy_at.unwrap_or(0.0));
                     info.job["conclusion"] = json!(conclusion);
+                    info.job["completed_at"] = json!(completed_at);
                     if let Some(job_id) = info.job["job_id"].as_i64() {
-                        concluded = Some((job_id, conclusion.clone()));
+                        concluded = Some((job_id, conclusion.clone(), completed_at));
                     }
                     app.log("info", "job", &format!("{name} job result: {conclusion}"));
                     if info.finish_job() {
@@ -1427,8 +1451,11 @@ async fn watch_logs(
             );
             tokio::spawn(enrich_job(app.clone(), name.clone()));
         }
-        if let Some((job_id, conclusion)) = concluded {
-            app.store.lock().unwrap().job_concluded(job_id, &conclusion);
+        if let Some((job_id, conclusion, completed_at)) = concluded {
+            app.store
+                .lock()
+                .unwrap()
+                .job_concluded(job_id, &conclusion, completed_at);
             app.emit(
                 "job_result",
                 json!({"runner": name, "job_id": job_id, "conclusion": conclusion}),
@@ -1483,8 +1510,11 @@ async fn enrich_job(app: Arc<App>, name: String) {
                     store.job_started(&found, &repo, &name, busy_at);
                     // The runner may already be reaped; apply its parked outcome.
                     if let (Some(id), Some(outcome)) = (job_id, pending.as_ref()) {
-                        if let Some(conclusion) = outcome["conclusion"].as_str() {
-                            store.job_concluded(id, conclusion);
+                        if let (Some(conclusion), Some(completed_at)) = (
+                            outcome["conclusion"].as_str(),
+                            outcome["completed_at"].as_f64(),
+                        ) {
+                            store.job_concluded(id, conclusion, completed_at);
                         }
                         store.set_job_artifacts(
                             id,

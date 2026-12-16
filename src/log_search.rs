@@ -512,7 +512,7 @@ mod tests {
             "head_branch": "main",
         });
         store.job_started(&info, "owner/repo", "runner", Some(1.0));
-        store.job_concluded(42, "failure");
+        store.job_concluded(42, "failure", crate::store::now());
         store.set_job_artifacts(42, Some(capture.to_str().unwrap()), None, None);
 
         let report = search(

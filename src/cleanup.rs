@@ -742,7 +742,7 @@ mod tests {
             "runner",
             Some(1.0),
         );
-        store.job_concluded(id, "failure");
+        store.job_concluded(id, "failure", crate::store::now());
     }
 
     #[test]

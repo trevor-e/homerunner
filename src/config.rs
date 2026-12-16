@@ -69,6 +69,7 @@ struct SupervisorSection {
     docker_cache_max_age_days: Option<u64>,
     build_cache_max_gb: Option<u64>,
     min_available_memory_gb: Option<u64>,
+    dockerd_stall_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -203,6 +204,9 @@ pub struct Config {
     /// Don't start another runner while the host's MemAvailable is below this
     /// many GiB, so a burst of heavy jobs queues instead of swapping (0 = off).
     pub min_available_memory_gb: u64,
+    /// Hold new runners while a container create or removal has been running
+    /// this many seconds: dockerd is stalled on the disk (0 = off).
+    pub dockerd_stall_s: u64,
     pub auth_source: String,
     /// Python versions baked into the Actions tool cache.
     pub python_versions: Vec<String>,
@@ -435,6 +439,7 @@ pub fn load(path: &Path) -> Result<Config> {
         docker_cache_max_age_days: raw.supervisor.docker_cache_max_age_days.unwrap_or(30),
         build_cache_max_gb: raw.supervisor.build_cache_max_gb.unwrap_or(25),
         min_available_memory_gb: raw.supervisor.min_available_memory_gb.unwrap_or(0),
+        dockerd_stall_s: raw.supervisor.dockerd_stall_s.unwrap_or(120),
         data_dir,
         auth_source: raw.auth.source.unwrap_or_else(|| "gh".into()),
         python_versions,
@@ -834,6 +839,7 @@ mod resource_limit_tests {
 
         let plain = load_body(&dir, "[[repos]]\nrepo = \"o/p\"\n").unwrap();
         assert_eq!(plain.min_available_memory_gb, 0);
+        assert_eq!(plain.dockerd_stall_s, 120);
         assert_eq!(plain.repos[0].cpus, None);
         assert_eq!(plain.repos[0].memory_gb, None);
     }

@@ -708,6 +708,7 @@ mod tests {
             docker_cache_max_age_days: 30,
             build_cache_max_gb: 25,
             min_available_memory_gb: 0,
+            dockerd_stall_s: 0,
             auth_source: "env:TEST_TOKEN".into(),
             python_versions: vec!["3.13".into()],
             node_version: "24".into(),

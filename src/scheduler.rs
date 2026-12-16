@@ -536,7 +536,7 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
         {
             want = 1;
         }
-        if !memory_allows_spawn(app) {
+        if !memory_allows_spawn(app) || !dockerd_allows_spawn(app) {
             return;
         }
         let free = app
@@ -827,12 +827,13 @@ async fn adopt_orphans(app: &Arc<App>) {
                     // minutes, and startup (all scheduling) used to wait for it.
                     let app = app.clone();
                     tokio::spawn(async move {
-                        kind.remove(&mc.container_id).await;
-                        app.log(
-                            "info",
-                            "recover",
-                            &format!("reaped stale container {}", mc.runner_name),
-                        );
+                        if remove_container(&app, kind, &mc.container_id, &mc.runner_name).await {
+                            app.log(
+                                "info",
+                                "recover",
+                                &format!("reaped stale container {}", mc.runner_name),
+                            );
+                        }
                     });
                 }
             }
@@ -946,8 +947,78 @@ pub(crate) fn parse_mem_available_gb(meminfo: &str) -> Option<f64> {
     Some(kb / (1024.0 * 1024.0))
 }
 
+/// Remove a runner's container, logging a removal that was slow or failed. Returns
+/// whether it is gone.
+async fn remove_container(
+    app: &Arc<App>,
+    kind: crate::config::RuntimeKind,
+    container_id: &str,
+    name: &str,
+) -> bool {
+    let started = std::time::Instant::now();
+    let result = kind.remove(container_id).await;
+    let secs = started.elapsed().as_secs();
+    match result {
+        Ok(()) => {
+            if secs >= SLOW_REMOVE_S {
+                app.log(
+                    "warn",
+                    "dockerd",
+                    &format!("removing {name} took {secs}s, waiting for other removals included"),
+                );
+            }
+            true
+        }
+        Err(error) => {
+            app.log(
+                "warn",
+                "dockerd",
+                &format!("could not remove {name} in {secs}s ({error}); the next homerunner start removes it"),
+            );
+            false
+        }
+    }
+}
+
+const SLOW_REMOVE_S: u64 = 60;
+
+/// Set while `dockerd_allows_spawn` is holding new runners.
+static DOCKERD_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether dockerd is keeping up. While a container create or removal has been
+/// stuck for `dockerd_stall_s` (the disk stalled under it), new runners wait: their
+/// creates would only queue behind it, and their jobs' writes would add to what
+/// stalled it. Logs only when the answer changes.
+fn dockerd_allows_spawn(app: &Arc<App>) -> bool {
+    let limit_s = app.config.dockerd_stall_s;
+    if limit_s == 0 {
+        return true;
+    }
+    let stuck = crate::runtime::oldest_in_flight().filter(|(_, age)| age.as_secs() >= limit_s);
+    let allows = stuck.is_none();
+    if DOCKERD_HOLDING.swap(!allows, std::sync::atomic::Ordering::Relaxed) == allows {
+        let msg = match &stuck {
+            None => "dockerd is keeping up again; starting runners".to_string(),
+            Some((what, age)) => format!(
+                "dockerd stalled: `{what}` has been running {}s (the disk is likely saturated); holding new runners",
+                age.as_secs()
+            ),
+        };
+        app.log(if allows { "info" } else { "warn" }, "dockerd", &msg);
+        app.emit(
+            "dockerd_hold",
+            json!({
+                "holding": !allows,
+                "operation": stuck.as_ref().map(|(what, _)| what.clone()),
+                "age_s": stuck.as_ref().map(|(_, age)| age.as_secs()),
+            }),
+        );
+    }
+    allows
+}
+
 async fn spawn_runner(app: &Arc<App>, repo_cfg: &RepoConfig) -> bool {
-    if !memory_allows_spawn(app) {
+    if !memory_allows_spawn(app) || !dockerd_allows_spawn(app) {
         return false;
     }
     let Some(name) = reserve_new_runner(app, repo_cfg) else {
@@ -1089,7 +1160,7 @@ async fn watch_exit(
     // The container is gone, so its slot and cache lane are free now: queued
     // jobs never wait on the post-mortem capture, removal and cleanup below.
     let Some(released) = app.release_slot(&name, true) else {
-        kind.remove(&container_id).await;
+        remove_container(&app, kind, &container_id, &name).await;
         return;
     };
     let exited_at = now();
@@ -1277,7 +1348,7 @@ async fn watch_exit(
             slot,
         );
     }
-    kind.remove(&container_id).await;
+    remove_container(&app, kind, &container_id, &name).await;
     let peak_mb = (info.peak_mem_bytes as f64 / (1024.0 * 1024.0)).round();
     let cpu_avg_pct =
         (info.cpu_sample_count > 0).then(|| info.cpu_sample_sum / info.cpu_sample_count as f64);
@@ -1611,6 +1682,16 @@ async fn watchdog(app: Arc<App>) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let ts = now();
+        // Otherwise a dockerd hold ends only at the next spawn attempt, and repos
+        // whose listeners are refilled only when a runner exits could wait long
+        // after the stall cleared.
+        if DOCKERD_HOLDING.load(std::sync::atomic::Ordering::Relaxed) && dockerd_allows_spawn(&app)
+        {
+            for repo_cfg in app.config.repos.clone() {
+                let app = app.clone();
+                tokio::spawn(async move { top_up(&app, &repo_cfg).await });
+            }
+        }
         let monitors = app.config.monitors.clone();
         let mut monitor_alerts = Vec::new();
         {

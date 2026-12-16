@@ -7,7 +7,10 @@ A fresh checkout stamps every file with the current time, which would make cargo
 rebuild every workspace crate anyway; so this also gives each tracked file whose
 content matches the previous job's its mtime from then. Changed files keep the
 checkout time, newer than anything in the cache, so cargo rebuilds exactly what a
-laptop would after `git checkout`.
+laptop would after `git checkout`. Directories get the same treatment: a build
+script's `rerun-if-changed=<dir>` makes cargo compare the newest mtime under the
+directory, the directories themselves included, so each tracked directory whose
+git tree is unchanged gets its mtime from then too.
 
 The runner's job-completed hook (`homerunner-build-cache --save`) records the
 mtimes for the next job. A job that never saves (killed runner) leaves no record,
@@ -66,6 +69,30 @@ def tracked(root):
     return files
 
 
+def tracked_dirs(root):
+    """{path: tree} for the directories git tracks under root, the root itself as "."."""
+    out = subprocess.run(
+        ["git", "-C", root, "ls-tree", "-r", "-d", "-z", "HEAD"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    tree = subprocess.run(
+        ["git", "-C", root, "rev-parse", "HEAD^{tree}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    dirs = {".": tree}
+    for entry in out.split(b"\0"):
+        if not entry:
+            continue
+        meta, path = entry.split(b"\t", 1)
+        _mode, kind, oid = meta.split(b" ")
+        if kind == b"tree":
+            dirs[os.fsdecode(path)] = oid.decode()
+    return dirs
+
+
 def restore(dirs):
     root = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
@@ -107,6 +134,16 @@ def restore(dirs):
             print(f"homerunner-build-cache: {os.path.relpath(target, root)} -> {cached}")
         else:
             print(f"homerunner-build-cache: {target} already exists; not cached")
+
+    # Last: linking target/ above changed its parent's mtime.
+    previous_dirs = record.get("dirs", {})
+    kept_dirs = 0
+    for path, tree in tracked_dirs(root).items():
+        old = previous_dirs.get(path)
+        if old and old[0] == tree:
+            os.utime(os.path.join(root, path), ns=(old[1], old[1]), follow_symlinks=False)
+            kept_dirs += 1
+    print(f"homerunner-build-cache: {kept_dirs} unchanged directories keep their mtimes")
 
 
 def lock_cache():
@@ -288,9 +325,24 @@ def save():
         except OSError:
             continue
         files[path] = [blob, st.st_mtime_ns]
+    # Likewise a directory holding a change: its tree in HEAD isn't what the job built.
+    touched = set()
+    for path in changed:
+        while path:
+            path = os.path.dirname(path)
+            touched.add(path or ".")
+    dirs = {}
+    for path, tree in tracked_dirs(root).items():
+        if path in touched:
+            continue
+        try:
+            st = os.lstat(os.path.join(root, path))
+        except OSError:
+            continue
+        dirs[path] = [tree, st.st_mtime_ns]
     tmp = RECORD + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"root": root, "files": files}, f)
+        json.dump({"root": root, "files": files, "dirs": dirs}, f)
     os.replace(tmp, RECORD)
 
 

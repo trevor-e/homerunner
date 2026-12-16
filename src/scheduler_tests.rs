@@ -501,18 +501,18 @@ fn a_draining_container_that_never_exits_is_overdue() {
 }
 
 #[test]
-fn job_end_comes_from_the_result_line_timestamp() {
+fn job_lines_are_timed_by_the_runner_timestamp() {
     let now = 1_797_316_000.0;
     // Both forms the runner prints: the diag line wrapping the console line, and bare.
-    let wrapped = "[RUNNER 2026-12-15 06:26:00Z INFO Terminal] WRITE LINE: \
+    let wrapped = "[RUNNER 2026-12-15 06:24:43Z INFO Terminal] WRITE LINE: \
                    2026-12-15 06:24:43Z: Job deploy-window completed with result: Succeeded";
-    assert_eq!(job_completed_at(wrapped, now), 1_797_315_883.0);
+    assert_eq!(line_time(wrapped, now), 1_797_315_883.0);
     let bare = "2026-12-15 06:24:43Z: Job deploy-window completed with result: Succeeded";
-    assert_eq!(job_completed_at(bare, now), 1_797_315_883.0);
-    // No timestamp, or one in the future (clock skew): when the line arrived.
-    assert_eq!(
-        job_completed_at("Job x completed with result: Failed", now),
-        now
-    );
-    assert_eq!(job_completed_at(bare, 1_797_315_000.0), 1_797_315_000.0);
+    assert_eq!(line_time(bare, now), 1_797_315_883.0);
+    let start = "2026-12-15 06:23:07Z: Running job: deploy-window";
+    assert_eq!(line_time(start, now), 1_797_315_787.0);
+    // No timestamp, one in the future, or one an hour off: when the line arrived.
+    assert_eq!(line_time("Job x completed with result: Failed", now), now);
+    assert_eq!(line_time(bare, 1_797_315_000.0), 1_797_315_000.0);
+    assert_eq!(line_time(bare, now + 7_200.0), now + 7_200.0);
 }

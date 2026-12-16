@@ -25,17 +25,22 @@ static RUNNING_JOB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Running job: (?<job>.+)$").unwrap());
 static COMPLETED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"completed with result: (?<result>\w+)").unwrap());
-/// The runner's own timestamp on a job line: `2026-12-15 06:24:43Z: Job ...`.
-static JOB_LINE_TS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})Z: Job ").unwrap());
+/// The runner's own timestamp on a job line: `2026-12-15 06:23:07Z: Running job: ...`
+/// or `2026-12-15 06:24:43Z: Job ... completed with result: ...`.
+static JOB_LINE_TS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})Z: (?:Running job|Job )").unwrap()
+});
 
-/// When the job ended, from its result line: the runner's timestamp on the line
-/// if it has one, since the line can reach us late when dockerd is slow, else now.
-fn job_completed_at(line: &str, now: f64) -> f64 {
+/// A runner's job line can reach us late when dockerd is slow; past this, its own
+/// timestamp is taken for a clock that disagrees with ours, and ignored.
+const LINE_TIME_MAX_LAG_S: f64 = 3_600.0;
+
+/// When a job line was printed: the runner's timestamp on it, else `now` (arrival).
+fn line_time(line: &str, now: f64) -> f64 {
     JOB_LINE_TS_RE
         .captures(line)
         .and_then(|caps| crate::github::parse_utc(&caps["ts"]))
-        .filter(|ts| *ts <= now)
+        .filter(|ts| *ts <= now && now - ts <= LINE_TIME_MAX_LAG_S)
         .unwrap_or(now)
 }
 
@@ -1391,7 +1396,7 @@ async fn watch_logs(
                 // A draining runner (preempted or exited) never takes a slot back.
                 if info.state == RunnerState::Listening {
                     info.state = RunnerState::Busy;
-                    info.busy_at = Some(now());
+                    info.busy_at = Some(line_time(&line, now()));
                     info.ran_job = true;
                     info.job = json!({"job_name": &caps["job"]});
                     became_busy = true;
@@ -1404,7 +1409,9 @@ async fn watch_logs(
                         "Canceled" => "cancelled".to_string(),
                         other => other.to_lowercase(),
                     };
-                    let completed_at = job_completed_at(&line, now());
+                    // Never before the start: both come from the same clock, but a
+                    // fallback to arrival time on one line only could cross them.
+                    let completed_at = line_time(&line, now()).max(info.busy_at.unwrap_or(0.0));
                     info.job["conclusion"] = json!(conclusion);
                     info.job["completed_at"] = json!(completed_at);
                     if let Some(job_id) = info.job["job_id"].as_i64() {

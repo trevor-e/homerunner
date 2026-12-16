@@ -262,7 +262,12 @@ pub fn parse_utc(text: &str) -> Option<f64> {
     let (year, month, day) = (date.next()??, date.next()??, date.next()??);
     let mut time = time.splitn(3, ':').map(|part| part.parse::<f64>().ok());
     let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0.0..24.0).contains(&hour)
+        || !(0.0..60.0).contains(&minute)
+        || !(0.0..61.0).contains(&second)
+    {
         return None;
     }
     // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
@@ -288,5 +293,7 @@ mod tests {
         assert_eq!(parse_utc("2024-02-29T12:00:00Z"), Some(1_709_208_000.0));
         assert_eq!(parse_utc("not a time"), None);
         assert_eq!(parse_utc("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_utc("2026-12-01T24:00:00Z"), None);
+        assert_eq!(parse_utc("2026-12-01TNaN:00:00Z"), None);
     }
 }

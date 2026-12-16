@@ -475,7 +475,9 @@ pub fn completion_fixes(jobs: &[Value], github: &BTreeMap<i64, f64>) -> Vec<Comp
             let github = *github.get(&job_id)?;
             // Start times agree within a second or two; a GitHub end before the
             // journal's start means the rows don't describe the same attempt.
-            (github < journal - 1.0 && github >= started - 5.0).then_some(CompletionFix {
+            // GitHub's end is a few seconds before the runner prints its result line,
+            // which is what the journal records now; leave rows that close alone.
+            (github < journal - REPAIR_MIN_S && github >= started - 5.0).then_some(CompletionFix {
                 job_id,
                 journal,
                 github,
@@ -483,6 +485,11 @@ pub fn completion_fixes(jobs: &[Value], github: &BTreeMap<i64, f64>) -> Vec<Comp
         })
         .collect()
 }
+
+const REPAIR_MIN_S: f64 = 5.0;
+
+/// GitHub REST calls `repair-durations` leaves for the supervisor, which shares the token.
+const REPAIR_API_RESERVE: i64 = 1_000;
 
 /// `homerunner repair-durations`: correct journal rows from GitHub's job records.
 pub async fn repair_durations(
@@ -500,6 +507,15 @@ pub async fn repair_durations(
         .iter()
         .filter_map(|job| Some((job["repo"].as_str()?.to_string(), job["run_id"].as_i64()?)))
         .collect();
+    let remaining = github.rate_limit().await?["remaining"]
+        .as_i64()
+        .unwrap_or(0);
+    anyhow::ensure!(
+        remaining - REPAIR_API_RESERVE >= runs.len() as i64,
+        "{} workflow runs to look up but only {remaining} GitHub API calls left this hour, \
+         {REPAIR_API_RESERVE} of which stay with the supervisor; try a shorter --since or wait",
+        runs.len()
+    );
     let mut ended = BTreeMap::new();
     for (repo, run_id) in &runs {
         match github.run_jobs(repo, *run_id).await {
@@ -727,7 +743,7 @@ mod tests {
         ];
         let github = BTreeMap::from([
             (1, 160.0), // late by four minutes
-            (2, 160.5), // already right
+            (2, 157.0), // within a few seconds: already right
             (3, 50.0),  // ends before the journal's start: another attempt
             (5, 160.0), // still running in the journal
         ]);

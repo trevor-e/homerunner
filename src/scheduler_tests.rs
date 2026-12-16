@@ -499,3 +499,20 @@ fn a_draining_container_that_never_exits_is_overdue() {
     info.draining_since = Some(ts - 30.0);
     assert!(!drain_overdue(&info, ts));
 }
+
+#[test]
+fn job_end_comes_from_the_result_line_timestamp() {
+    let now = 1_797_316_000.0;
+    // Both forms the runner prints: the diag line wrapping the console line, and bare.
+    let wrapped = "[RUNNER 2026-12-15 06:26:00Z INFO Terminal] WRITE LINE: \
+                   2026-12-15 06:24:43Z: Job deploy-window completed with result: Succeeded";
+    assert_eq!(job_completed_at(wrapped, now), 1_797_315_883.0);
+    let bare = "2026-12-15 06:24:43Z: Job deploy-window completed with result: Succeeded";
+    assert_eq!(job_completed_at(bare, now), 1_797_315_883.0);
+    // No timestamp, or one in the future (clock skew): when the line arrived.
+    assert_eq!(
+        job_completed_at("Job x completed with result: Failed", now),
+        now
+    );
+    assert_eq!(job_completed_at(bare, 1_797_315_000.0), 1_797_315_000.0);
+}

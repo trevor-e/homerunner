@@ -232,4 +232,61 @@ impl GitHub {
         let body = self.get("/rate_limit").await?;
         Ok(body["resources"]["core"].clone())
     }
+
+    /// Every job of a workflow run, all attempts included.
+    pub async fn run_jobs(&self, repo: &str, run_id: i64) -> Result<Vec<Value>> {
+        let mut jobs = Vec::new();
+        for page in 1.. {
+            let body = self
+                .get(&format!(
+                    "/repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100&page={page}"
+                ))
+                .await?;
+            let batch = body["jobs"].as_array().cloned().unwrap_or_default();
+            let done = batch.len() < 100;
+            jobs.extend(batch);
+            if done {
+                break;
+            }
+        }
+        Ok(jobs)
+    }
+}
+
+/// Seconds since the epoch for a UTC time written `2026-12-15T06:24:43Z` (GitHub)
+/// or `2026-12-15 06:24:43` (the runner's log lines).
+pub fn parse_utc(text: &str) -> Option<f64> {
+    let text = text.trim().trim_end_matches('Z');
+    let (date, time) = text.split_once(['T', ' '])?;
+    let mut date = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let mut time = time.splitn(3, ':').map(|part| part.parse::<f64>().ok());
+    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days as f64 * 86_400.0 + hour * 3_600.0 + minute * 60.0 + second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_utc;
+
+    #[test]
+    fn parses_github_and_runner_timestamps() {
+        assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(parse_utc("2026-12-15T06:24:43Z"), Some(1_797_315_883.0));
+        assert_eq!(parse_utc("2026-12-15 06:24:43"), Some(1_797_315_883.0));
+        assert_eq!(parse_utc("2024-02-29T12:00:00Z"), Some(1_709_208_000.0));
+        assert_eq!(parse_utc("not a time"), None);
+        assert_eq!(parse_utc("2026-13-01T00:00:00Z"), None);
+    }
 }

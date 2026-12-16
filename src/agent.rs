@@ -4,7 +4,7 @@
 use crate::store::{JobFilter, Store};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct AnalyticsQuery {
@@ -454,6 +454,79 @@ pub fn why_text(digest: &Value) -> String {
     out
 }
 
+/// A journal row whose `completed_at` is later than GitHub's: (job id, journal, GitHub).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionFix {
+    pub job_id: i64,
+    pub journal: f64,
+    pub github: f64,
+}
+
+/// Before the fix for t-2787 the journal stamped a job's end when its runner was
+/// torn down, or when enrichment found the job id, often minutes late. Given the
+/// journal's jobs and GitHub's `completed_at` per job id, the rows to correct.
+/// Only ever moves an end earlier, and never before the job's start.
+pub fn completion_fixes(jobs: &[Value], github: &BTreeMap<i64, f64>) -> Vec<CompletionFix> {
+    jobs.iter()
+        .filter_map(|job| {
+            let job_id = job["gh_job_id"].as_i64()?;
+            let journal = job["completed_at"].as_f64()?;
+            let started = job["started_at"].as_f64()?;
+            let github = *github.get(&job_id)?;
+            // Start times agree within a second or two; a GitHub end before the
+            // journal's start means the rows don't describe the same attempt.
+            (github < journal - 1.0 && github >= started - 5.0).then_some(CompletionFix {
+                job_id,
+                journal,
+                github,
+            })
+        })
+        .collect()
+}
+
+/// `homerunner repair-durations`: correct journal rows from GitHub's job records.
+pub async fn repair_durations(
+    store: &Store,
+    github: &crate::github::GitHub,
+    since: &str,
+    dry_run: bool,
+) -> Result<Vec<CompletionFix>> {
+    let completed_after = window_seconds(since)?.map(|seconds| now() - seconds);
+    let jobs = store.filtered_jobs(&JobFilter {
+        completed_after,
+        ..Default::default()
+    });
+    let runs: BTreeSet<(String, i64)> = jobs
+        .iter()
+        .filter_map(|job| Some((job["repo"].as_str()?.to_string(), job["run_id"].as_i64()?)))
+        .collect();
+    let mut ended = BTreeMap::new();
+    for (repo, run_id) in &runs {
+        match github.run_jobs(repo, *run_id).await {
+            Ok(found) => {
+                for job in found {
+                    if let (Some(id), Some(at)) = (
+                        job["id"].as_i64(),
+                        job["completed_at"]
+                            .as_str()
+                            .and_then(crate::github::parse_utc),
+                    ) {
+                        ended.insert(id, at);
+                    }
+                }
+            }
+            Err(error) => eprintln!("warning: {repo} run {run_id}: {error}"),
+        }
+    }
+    let fixes = completion_fixes(&jobs, &ended);
+    if !dry_run {
+        for fix in &fixes {
+            store.set_job_completed_at(fix.job_id, fix.github)?;
+        }
+    }
+    Ok(fixes)
+}
+
 pub fn jobs_table(jobs: &[Value]) -> String {
     let mut out = String::new();
     for j in jobs {
@@ -622,7 +695,7 @@ mod tests {
                 "job_name": "tests",
             });
             store.job_started(&info, "owner/repo", "runner", Some(now() - seconds));
-            store.job_concluded(id, conclusion);
+            store.job_concluded(id, conclusion, now());
         }
         store.set_job_resources(3, 900.0, true, Some(160.0), Some(220.0));
 
@@ -641,6 +714,31 @@ mod tests {
         assert!(text.contains("owner/repo"));
         assert!(text.contains("intermittent-failures"));
         assert!(text.contains("Recommendations"));
+    }
+
+    #[test]
+    fn completion_fixes_only_move_ends_earlier_and_after_the_start() {
+        let jobs = vec![
+            json!({"gh_job_id": 1, "started_at": 100.0, "completed_at": 400.0}),
+            json!({"gh_job_id": 2, "started_at": 100.0, "completed_at": 160.0}),
+            json!({"gh_job_id": 3, "started_at": 100.0, "completed_at": 400.0}),
+            json!({"gh_job_id": 4, "started_at": 100.0, "completed_at": 400.0}),
+            json!({"gh_job_id": 5, "started_at": 100.0, "completed_at": null}),
+        ];
+        let github = BTreeMap::from([
+            (1, 160.0), // late by four minutes
+            (2, 160.5), // already right
+            (3, 50.0),  // ends before the journal's start: another attempt
+            (5, 160.0), // still running in the journal
+        ]);
+        assert_eq!(
+            completion_fixes(&jobs, &github),
+            vec![CompletionFix {
+                job_id: 1,
+                journal: 400.0,
+                github: 160.0
+            }]
+        );
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub struct DockerCacheRecord {
     pub last_used: f64,
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -177,11 +177,23 @@ impl Store {
         );
     }
 
-    pub fn job_concluded(&self, gh_job_id: i64, conclusion: &str) {
+    /// `completed_at` is when the job itself ended (its result line), not when
+    /// this is called: the call can come minutes later, after teardown or once
+    /// enrichment finds the job id.
+    pub fn job_concluded(&self, gh_job_id: i64, conclusion: &str, completed_at: f64) {
         let _ = self.db.execute(
             "UPDATE jobs SET conclusion=?2, completed_at=?3 WHERE gh_job_id=?1",
-            params![gh_job_id, conclusion, now()],
+            params![gh_job_id, conclusion, completed_at],
         );
+    }
+
+    /// Correct a job's recorded end (see `homerunner repair-durations`).
+    pub fn set_job_completed_at(&self, gh_job_id: i64, completed_at: f64) -> Result<()> {
+        self.db.execute(
+            "UPDATE jobs SET completed_at=?2 WHERE gh_job_id=?1",
+            params![gh_job_id, completed_at],
+        )?;
+        Ok(())
     }
 
     pub fn set_job_artifacts(
@@ -587,7 +599,7 @@ mod tests {
         store.job_started(&job_info(42, "tests"), "owner/repo", "runner-1", Some(10.0));
         store.set_job_artifacts(42, Some("/logs/42"), Some("kept:42"), Some("docker"));
         store.set_job_resources(42, 384.0, true, Some(72.0), Some(130.0));
-        store.job_concluded(42, "failure");
+        store.job_concluded(42, "failure", now());
 
         let job = store.job(42).unwrap();
         assert_eq!(job["repo"], "owner/repo");
@@ -628,9 +640,9 @@ mod tests {
     fn filtered_jobs_apply_dimensions_and_time_window() {
         let store = memory_store();
         store.job_started(&job_info(1, "tests"), "owner/one", "runner-1", Some(1.0));
-        store.job_concluded(1, "success");
+        store.job_concluded(1, "success", now());
         store.job_started(&job_info(2, "lint"), "owner/two", "runner-2", Some(2.0));
-        store.job_concluded(2, "failure");
+        store.job_concluded(2, "failure", now());
         store
             .db
             .execute("UPDATE jobs SET completed_at=10 WHERE gh_job_id=1", [])
@@ -701,9 +713,9 @@ mod tests {
     fn latest_failed_ignores_newer_successful_jobs() {
         let store = memory_store();
         store.job_started(&job_info(1, "failed"), "owner/repo", "runner-1", Some(10.0));
-        store.job_concluded(1, "failure");
+        store.job_concluded(1, "failure", now());
         store.job_started(&job_info(2, "passed"), "owner/repo", "runner-2", Some(20.0));
-        store.job_concluded(2, "success");
+        store.job_concluded(2, "success", now());
         store
             .db
             .execute("UPDATE jobs SET completed_at=10 WHERE gh_job_id=1", [])
@@ -721,7 +733,7 @@ mod tests {
     fn consecutive_failures_includes_unsettled_current_job() {
         let store = memory_store();
         store.job_started(&job_info(1, "tests"), "owner/repo", "runner-1", Some(10.0));
-        store.job_concluded(1, "failure");
+        store.job_concluded(1, "failure", now());
         store.job_started(&job_info(2, "tests"), "owner/repo", "runner-2", Some(20.0));
 
         assert_eq!(
@@ -735,7 +747,7 @@ mod tests {
             2
         );
 
-        store.job_concluded(2, "success");
+        store.job_concluded(2, "success", now());
         store.job_started(&job_info(3, "tests"), "owner/repo", "runner-3", Some(30.0));
         assert_eq!(
             store.consecutive_failures(

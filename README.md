@@ -132,6 +132,7 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
 | `status` | pool summary |
 | `jobs [--json]` | job history, with log/workspace availability |
 | `analytics [--repo …] [--workflow …] [--job-name …] [--since 30d] [--json]` | cross-run pass-rate, duration, CPU/memory, OOM, and regression analysis |
+| `repair-durations [--since 30d] [--dry-run]` | correct job end times recorded late by older versions from GitHub's (one REST call per workflow run) |
 | `why [job] [--json]` | failure digest: what ran, log excerpt around the error |
 | `logs [job]` | full captured step logs (`latest`, `latest-failed`, or an id) |
 | `search <query> [--since 30d] [--json]` | search retained logs across jobs with repo/workflow/branch/step/severity filters |

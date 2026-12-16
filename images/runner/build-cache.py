@@ -141,7 +141,10 @@ def restore(dirs):
     for path, tree in tracked_dirs(root).items():
         old = previous_dirs.get(path)
         if old and old[0] == tree:
-            os.utime(os.path.join(root, path), ns=(old[1], old[1]), follow_symlinks=False)
+            try:
+                os.utime(os.path.join(root, path), ns=(old[1], old[1]), follow_symlinks=False)
+            except OSError:
+                continue
             kept_dirs += 1
     print(f"homerunner-build-cache: {kept_dirs} unchanged directories keep their mtimes")
 
@@ -326,6 +329,15 @@ def save():
             continue
         files[path] = [blob, st.st_mtime_ns]
     # Likewise a directory holding a change: its tree in HEAD isn't what the job built.
+    # Untracked and ignored entries count: one the next checkout lacks changes its
+    # directory's listing, and only the directory's mtime would show that to cargo.
+    # (This includes target/ links, which costs only their parents' own mtimes.)
+    untracked = subprocess.run(
+        ["git", "-C", root, "ls-files", "--others", "--directory", "-z"],
+        check=True,
+        capture_output=True,
+    ).stdout.split(b"\0")
+    changed |= {os.fsdecode(p).rstrip("/") for p in untracked if p}
     touched = set()
     for path in changed:
         while path:

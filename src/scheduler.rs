@@ -982,19 +982,21 @@ async fn remove_container(
 
 const SLOW_REMOVE_S: u64 = 60;
 
-/// Whether dockerd is keeping up. While a container create, removal or commit has
-/// been stuck for `dockerd_stall_s` (the disk stalled under it), new runners wait:
-/// their creates would only queue behind it, and their jobs' writes would add to
-/// what stalled it. Logs only when the answer changes.
+/// Set while `dockerd_allows_spawn` is holding new runners.
+static DOCKERD_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether dockerd is keeping up. While a container create or removal has been
+/// stuck for `dockerd_stall_s` (the disk stalled under it), new runners wait: their
+/// creates would only queue behind it, and their jobs' writes would add to what
+/// stalled it. Logs only when the answer changes.
 fn dockerd_allows_spawn(app: &Arc<App>) -> bool {
-    static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let limit_s = app.config.dockerd_stall_s;
     if limit_s == 0 {
         return true;
     }
     let stuck = crate::runtime::oldest_in_flight().filter(|(_, age)| age.as_secs() >= limit_s);
     let allows = stuck.is_none();
-    if HOLDING.swap(!allows, std::sync::atomic::Ordering::Relaxed) == allows {
+    if DOCKERD_HOLDING.swap(!allows, std::sync::atomic::Ordering::Relaxed) == allows {
         let msg = match &stuck {
             None => "dockerd is keeping up again; starting runners".to_string(),
             Some((what, age)) => format!(
@@ -1680,6 +1682,16 @@ async fn watchdog(app: Arc<App>) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let ts = now();
+        // Otherwise a dockerd hold ends only at the next spawn attempt, and repos
+        // whose listeners are refilled only when a runner exits could wait long
+        // after the stall cleared.
+        if DOCKERD_HOLDING.load(std::sync::atomic::Ordering::Relaxed) && dockerd_allows_spawn(&app)
+        {
+            for repo_cfg in app.config.repos.clone() {
+                let app = app.clone();
+                tokio::spawn(async move { top_up(&app, &repo_cfg).await });
+            }
+        }
         let monitors = app.config.monitors.clone();
         let mut monitor_alerts = Vec::new();
         {

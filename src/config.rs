@@ -204,8 +204,8 @@ pub struct Config {
     /// Don't start another runner while the host's MemAvailable is below this
     /// many GiB, so a burst of heavy jobs queues instead of swapping (0 = off).
     pub min_available_memory_gb: u64,
-    /// Hold new runners while a container create, removal or commit has been
-    /// running this many seconds: dockerd is stalled on the disk (0 = off).
+    /// Hold new runners while a container create or removal has been running
+    /// this many seconds: dockerd is stalled on the disk (0 = off).
     pub dockerd_stall_s: u64,
     pub auth_source: String,
     /// Python versions baked into the Actions tool cache.

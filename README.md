@@ -162,12 +162,12 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   containers run inside it and share the cap. `min_available_memory_gb` in
   `[supervisor]` holds new runners while the host's MemAvailable is below it,
   so a burst of heavy jobs queues instead of swapping. All are off by default.
-- Containers are removed one at a time, and so are failed-job workspace
-  commits: several at once, as when a burst of jobs ends together, flood a
-  slow disk's writeback and stall dockerd for everyone. Each `docker rm`
-  attempt gives up after 3 minutes and is retried twice; a container that
-  still won't go is removed at the next start. While a container create,
-  removal or commit has been running for `dockerd_stall_s` (default 120),
+- Containers are removed one at a time: several removals at once, as when a
+  burst of jobs ends together, flood a slow disk's writeback and stall
+  dockerd for everyone. Each `docker rm` attempt gives up after 3 minutes and
+  is retried twice; a container that still won't go is removed at the next
+  start. While a container create or removal has been running for
+  `dockerd_stall_s` (default 120), retries included,
   dockerd is taken to be stalled on the disk and new runners wait: their
   creates would only queue behind it, and their jobs' writes would add to the
   load. The service log says when the hold starts and ends (`[dockerd]`).

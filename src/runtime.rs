@@ -15,17 +15,18 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Semaphore};
 
-/// Runtime operations that write to the host's disk (create, remove, commit) still in
-/// flight, by id: what and since when. When the disk stalls, dockerd blocks in them
+/// Container creates and removals still in flight, by id: what and since when. When the disk stalls, dockerd blocks in them
 /// for many minutes; the oldest one's age is how the scheduler notices.
 static IN_FLIGHT: LazyLock<Mutex<HashMap<u64, (String, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_OP: AtomicU64 = AtomicU64::new(0);
 
-/// Removals and workspace commits go one at a time. Each unlinks or copies a whole
-/// container's writable layer (a checkout, node_modules, tool caches); several at
-/// once, as when a burst of jobs ends together, queue the disk's writeback behind
-/// them and stall everything else on it, dockerd's own creates included.
+/// Removals go one at a time. Each unlinks a whole container's writable layer (a
+/// checkout, node_modules, tool caches); several at once, as when a burst of jobs
+/// ends together, queue the disk's writeback behind them and stall everything else
+/// on it, dockerd's own creates included. (Workspace commits stay outside this and
+/// the stall check: they are rare, skipped while the disk is busy, and can rightly
+/// take minutes.)
 static TEARDOWN: Semaphore = Semaphore::const_new(1);
 
 /// One `docker rm` attempt's limit. A stalled dockerd keeps working on the removal
@@ -161,8 +162,12 @@ async fn remove_once(argv: &[&str]) -> Result<()> {
         ),
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() || stderr.contains("No such container") || stderr.contains("not found")
-    {
+    // Each runtime's own wording for a container that is already gone.
+    let gone = match argv[0] {
+        "docker" => stderr.contains("No such container"),
+        _ => stderr.contains("not found"),
+    };
+    if out.status.success() || gone {
         return Ok(());
     }
     bail!("{} {} failed: {}", argv[0], argv[1], stderr.trim())
@@ -469,8 +474,6 @@ impl RuntimeKind {
     pub async fn commit_image(self, container_id: &str, tag: &str) -> Result<()> {
         match self {
             RuntimeKind::Docker => {
-                let _turn = TEARDOWN.acquire().await?;
-                let _op = InFlight::start(format!("commit {tag}"));
                 run(&[
                     "docker",
                     "commit",
@@ -628,10 +631,13 @@ impl RuntimeKind {
             RuntimeKind::AppleContainer => &["container", "rm", "-f", container_id],
         };
         let mut delays = REMOVE_RETRY_DELAYS.iter();
+        // One entry for the whole removal, retries included: a timed-out attempt
+        // leaves dockerd still working on it, so the stall isn't over.
+        let mut in_flight = None;
         loop {
             let attempt = {
                 let _turn = TEARDOWN.acquire().await?;
-                let _op = InFlight::start(format!("rm {container_id:.12}"));
+                in_flight.get_or_insert_with(|| InFlight::start(format!("rm {container_id:.12}")));
                 remove_once(argv).await
             };
             match (attempt, delays.next()) {
@@ -739,11 +745,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_container_already_gone_counts_as_removed() {
-        let gone = [
-            "sh",
-            "-c",
-            "echo 'Error: No such container: abc' >&2; exit 1",
-        ];
+        // Not `docker`, so the generic wording counts.
+        let gone = ["sh", "-c", "echo 'Error: abc not found' >&2; exit 1"];
         assert!(remove_once(&gone).await.is_ok());
         assert!(remove_once(&["true"]).await.is_ok());
         let busy = ["sh", "-c", "echo 'removal already in progress' >&2; exit 1"];

@@ -214,6 +214,16 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   - run: if command -v homerunner-build-cache >/dev/null; then homerunner-build-cache backend; fi
   ```
 
+- Rust compilations go through [mbx](https://github.com/jdx/mr-boxington)
+  (Mr Boxington), pinned in the image with its cargo shim first on `PATH`, so
+  plain `cargo` needs no workflow change. Its store, `~/.cache/mbx`, is on the
+  shared cache volume, so a crate one repo's job compiled is restored in any
+  other slot or repo with the same inputs. That covers work a slot's build cache
+  doesn't hold, such as a slot's first job or dependencies another repo shares.
+  Managed targets are off (`MBX_TARGET_VIEWS=0`), so `target/` stays where the
+  job or `homerunner-build-cache` puts it. `MBX_GC_MAX_TOTAL_SIZE` (40 GiB)
+  bounds the store. `~/.cargo/bin/cargo` bypasses mbx.
+
 Cleanup runs at startup, after completed jobs, and daily. Log, workspace,
 metadata, event, cache, and service-log retention are all bounded in config.
 

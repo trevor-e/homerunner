@@ -208,6 +208,38 @@ RUN for entry in .package-cache .package-cache-mutate .global-cache; do \
     printf '[database]\npath = "/home/runner/.cache/cargo/advisory-db"\nfetch = true\nstale = false\n' > /home/runner/.cargo/audit.toml; \
     chown runner:runner /home/runner/.cargo/audit.toml
 
+# mbx (Mr Boxington, jdx/mr-boxington), a Rust build cache. Its cargo shim is first
+# on PATH, so a job's plain `cargo` runs through it with no workflow change. Its
+# store, ~/.cache/mbx, is in the shared ~/.cache volume, so every runner of every
+# repo reuses compilations; containers sharing a store each need their own
+# compiler shim directory (MBX_SHIMS_DIR, in the image). Managed targets are off:
+# a repo's checkout path is the same in every slot, so two of its jobs would share
+# one managed target, so target/ stays where the job or homerunner-build-cache puts
+# it. MBX_GC_MAX_TOTAL_SIZE bounds the shared store. Bypass: ~/.cargo/bin/cargo.
+ARG MBX_VERSION=2.4.0
+ARG MBX_SHA256_X86_64=82b84e9aff361d21a7285358d9bc311b8967705e335102de8b003b6d68fdef72
+ARG MBX_SHA256_AARCH64=401330424f59896e3cd7befb63e10c01dda131eac70c9aea172be446da05a5a3
+RUN set -eux; \
+    arch=$(uname -m); \
+    case "$arch" in \
+      x86_64) sha=${MBX_SHA256_X86_64} ;; \
+      aarch64) sha=${MBX_SHA256_AARCH64} ;; \
+      *) echo "no mbx build for $arch" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o /tmp/mbx.tar.gz \
+      "https://github.com/jdx/mr-boxington/releases/download/v${MBX_VERSION}/mbx-${arch}-unknown-linux-gnu.tar.gz"; \
+    echo "${sha}  /tmp/mbx.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/mbx.tar.gz -C /usr/local/bin mbx; \
+    rm /tmp/mbx.tar.gz; \
+    mbx --version
+ENV PATH=/home/runner/.local/share/mbx/bin:$PATH \
+    MBX_SHIMS_DIR=/home/runner/.local/share/mbx/shims \
+    MBX_TARGET_VIEWS=0 \
+    MBX_GC_MAX_TOTAL_SIZE=40GiB
+USER runner
+RUN mbx setup && rm -rf /home/runner/.cache/mbx && ls -la /home/runner/.local/share/mbx/bin/cargo
+USER root
+
 # The inner dockerd cannot nest overlayfs on the container's own overlay FS.
 VOLUME /var/lib/docker
 

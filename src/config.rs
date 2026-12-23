@@ -70,6 +70,7 @@ struct SupervisorSection {
     build_cache_max_gb: Option<u64>,
     min_available_memory_gb: Option<u64>,
     dockerd_stall_s: Option<u64>,
+    lease_slice: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -207,6 +208,9 @@ pub struct Config {
     /// Hold new runners while a container create or removal has been running
     /// this many seconds: dockerd is stalled on the disk (0 = off).
     pub dockerd_stall_s: u64,
+    /// The systemd user slice a project's local builds run in, with `{project}` in
+    /// its name. A CPU lease raises its weight along with the project's runners'.
+    pub lease_slice: Option<String>,
     pub auth_source: String,
     /// Python versions baked into the Actions tool cache.
     pub python_versions: Vec<String>,
@@ -440,6 +444,7 @@ pub fn load(path: &Path) -> Result<Config> {
         build_cache_max_gb: raw.supervisor.build_cache_max_gb.unwrap_or(25),
         min_available_memory_gb: raw.supervisor.min_available_memory_gb.unwrap_or(0),
         dockerd_stall_s: raw.supervisor.dockerd_stall_s.unwrap_or(120),
+        lease_slice: raw.supervisor.lease_slice,
         data_dir,
         auth_source: raw.auth.source.unwrap_or_else(|| "gh".into()),
         python_versions,

@@ -132,6 +132,8 @@ pub struct RunnerInfo {
     /// The container has exited, so its inner dockerd no longer uses the
     /// cache volume, even if teardown is still running.
     pub exited: bool,
+    /// The CPU weight last set on the container (CPU leases).
+    pub cpu_weight: Option<u32>,
     /// When the runner stopped holding a slot (container exit or preemption).
     pub draining_since: Option<f64>,
 }
@@ -161,6 +163,7 @@ impl RunnerInfo {
             retain_workspace: false,
             docker_cache_slot: None,
             exited: false,
+            cpu_weight: None,
             draining_since: None,
         }
     }
@@ -300,6 +303,30 @@ impl App {
         let _ = self.change_tx.send(data);
     }
 
+    /// Busy runners whose CPU weight no longer fits the leases and the other
+    /// running jobs, with the weight to set. Marks them as set.
+    pub fn stale_runner_weights(
+        &self,
+        leases: &[crate::lease::Lease],
+    ) -> Vec<(crate::config::RuntimeKind, String, u32)> {
+        let mut runners = self.runners.lock().unwrap();
+        let busy: Vec<(String, String)> = runners
+            .iter()
+            .filter(|(_, r)| r.state == RunnerState::Busy)
+            .map(|(name, r)| (name.clone(), r.repo_cfg.repo.clone()))
+            .collect();
+        crate::lease::runner_weights(&busy, leases)
+            .into_iter()
+            .filter_map(|(name, weight)| {
+                let info = runners.get_mut(&name)?;
+                (info.cpu_weight != Some(weight)).then(|| {
+                    info.cpu_weight = Some(weight);
+                    (info.repo_cfg.runtime, info.container_id.clone(), weight)
+                })
+            })
+            .collect()
+    }
+
     fn live_count(&self, repo: Option<&str>) -> u32 {
         self.runners
             .lock()
@@ -388,12 +415,14 @@ impl App {
     }
 
     pub fn snapshot(&self) -> Value {
+        let leases: Vec<_> = self.store.lock().unwrap().leases();
         let runners = self.runners.lock().unwrap();
         let repo_capacity: u32 = self.config.repos.iter().map(|rc| rc.max).sum();
         json!({
             "degraded": *self.degraded.lock().unwrap(),
             "capacity": repo_capacity.min(self.config.max_total_runners),
             "max_total_runners": self.config.max_total_runners,
+            "leases": leases.iter().filter(|l| l.expires_at > now()).collect::<Vec<_>>(),
             "repos": self.config.repos.iter().map(|rc| json!({
                 "repo": rc.repo,
                 "runtime": rc.runtime.name(),
@@ -456,6 +485,7 @@ pub async fn start(app: Arc<App>) {
     tokio::spawn(watchdog(app.clone()));
     tokio::spawn(stats_sampler(app.clone()));
     tokio::spawn(burst_poller(app.clone()));
+    tokio::spawn(crate::lease::applier(app.clone()));
     app.log("info", "scheduler", "started");
 }
 

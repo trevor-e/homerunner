@@ -140,6 +140,7 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
 | `exec [job] [-- cmd]` | shell inside a kept failed-job workspace; `-- cmd` runs one command, no TTY (for agents/scripts) |
 | `live [runner-or-job] [-- cmd]` | attach to a live runner (default: latest busy runner), or run one command without a TTY |
 | `gc [--dry-run] [--json]` | reconcile retained artifacts and enforce cleanup policy |
+| `lease [project] [--share 3] [--for 2h] [--note …] [--end]` | give a project a bigger share of the CPU for a while; alone, list the leases |
 | `events [--json]` | follow the live event stream (`job_started`, `job_result`, `burst`, …; NDJSON with `--json`) |
 | `mcp` | MCP server over stdio: `claude mcp add homerunner -- homerunner mcp` |
 | `doctor` | check token, runtime, image, repo access |
@@ -162,6 +163,15 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
   containers run inside it and share the cap. `min_available_memory_gb` in
   `[supervisor]` holds new runners while the host's MemAvailable is below it,
   so a burst of heavy jobs queues instead of swapping. All are off by default.
+- Repos with jobs running split the CPU evenly, however many runners each has
+  (Docker's `--cpu-shares`, updated as jobs come and go). `homerunner lease
+  <project>` counts one as 3 (`--share` up to 10) for 2 hours (`--for` up to
+  12h), after which it ends by itself. A share only matters while the CPU is
+  contended: a project that isn't using its lease costs the others nothing.
+  With `lease_slice = "heavy-{project}.slice"` in `[supervisor]`, a lease also
+  sets the weight of that systemd user slice, for local builds run in it
+  (`systemd-run --user --scope --slice=heavy-myrepo.slice …`; characters other
+  than letters and digits in the project's name become `_`).
 - Containers are removed one at a time: several removals at once, as when a
   burst of jobs ends together, flood a slow disk's writeback and stall
   dockerd for everyone. Each `docker rm` attempt gives up after 3 minutes and

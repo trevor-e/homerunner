@@ -19,6 +19,7 @@ docker_cache_max_age_days = 30 # prune unused per-slot Docker caches; 0 disables
 build_cache_max_gb = 25        # a slot's build cache (homerunner-build-cache) is trimmed, LRU first, past this
 min_available_memory_gb = 0    # hold new runners while host MemAvailable is below this (0 = off)
 dockerd_stall_s = 120          # hold new runners while a container create/rm has run this long (0 = off)
+# lease_slice = "heavy-{project}.slice"  # systemd user slice of a project's local builds; `homerunner lease` raises it too
 
 [auth]
 source = "gh"                  # `gh auth token` | "env:HOMERUNNER_PAT" | "file:~/.homerunner-pat"

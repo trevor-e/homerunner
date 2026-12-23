@@ -2,6 +2,7 @@ mod agent;
 mod cleanup;
 mod config;
 mod github;
+mod lease;
 mod log_search;
 mod logging;
 mod mcp;
@@ -134,6 +135,24 @@ enum Cmd {
         #[arg(last = true)]
         cmd: Vec<String>,
     },
+    /// Give a project a bigger share of the CPU for a while, in CI and in its local
+    /// builds; without a project, list the current leases
+    Lease {
+        /// Repo name, with or without its owner
+        project: Option<String>,
+        /// How many shares: busy projects without a lease have one each (2-10)
+        #[arg(long, default_value_t = 3)]
+        share: u32,
+        /// How long, at most 12h; asking again replaces the lease
+        #[arg(long = "for", default_value = "2h")]
+        length: String,
+        /// What it's for, shown in the list
+        #[arg(long)]
+        note: Option<String>,
+        /// End the project's lease now
+        #[arg(long)]
+        end: bool,
+    },
     /// Follow the live event stream (typed JSON with --json, NDJSON)
     Events {
         #[arg(long)]
@@ -186,6 +205,31 @@ async fn main() -> Result<()> {
     match cli.command {
         Cmd::Run => run(cfg).await,
         Cmd::Status => status(cfg).await,
+        Cmd::Lease {
+            project,
+            share,
+            length,
+            note,
+            end,
+        } => {
+            let store = store::Store::open(&cfg.db_path())?;
+            match project {
+                Some(project) if end => {
+                    let project = lease::project_name(&project)?;
+                    if store.end_lease(&project)? {
+                        println!("{project}: lease ended");
+                    } else {
+                        println!("{project} has no lease");
+                    }
+                }
+                Some(project) => {
+                    store.put_lease(&lease::new_lease(&project, share, &length, note)?)?
+                }
+                None => {}
+            }
+            print_leases(&store.leases());
+            Ok(())
+        }
         Cmd::Doctor => doctor(cfg).await,
         Cmd::BuildImage => build_image(
             &default_image(&cfg),
@@ -563,6 +607,27 @@ async fn run(cfg: config::Config) -> Result<()> {
     Ok(())
 }
 
+fn print_leases(leases: &[lease::Lease]) {
+    let ts = store::now();
+    let active: Vec<_> = leases.iter().filter(|l| l.expires_at > ts).collect();
+    if active.is_empty() {
+        println!("no CPU leases: busy projects split the CPU evenly");
+    }
+    for lease in active {
+        println!(
+            "{}: {}x CPU for another {:.0}m{}",
+            lease.project,
+            lease.share,
+            ((lease.expires_at - ts) / 60.0).ceil(),
+            lease
+                .note
+                .as_deref()
+                .map(|note| format!(" ({note})"))
+                .unwrap_or_default()
+        );
+    }
+}
+
 async fn status(cfg: config::Config) -> Result<()> {
     let url = format!("http://127.0.0.1:{}/api/state", cfg.dashboard_port);
     let resp = reqwest::Client::new()
@@ -597,6 +662,14 @@ async fn status(cfg: config::Config) -> Result<()> {
             repo["max"],
             repo["runtime"].as_str().unwrap_or("?"),
             window,
+        );
+    }
+    for lease in data["leases"].as_array().into_iter().flatten() {
+        println!(
+            "lease: {} has {}x CPU for another {:.0}m",
+            lease["project"].as_str().unwrap_or("?"),
+            lease["share"],
+            ((lease["expires_at"].as_f64().unwrap_or(0.0) - store::now()) / 60.0).ceil(),
         );
     }
     for r in data["runners"].as_array().into_iter().flatten() {

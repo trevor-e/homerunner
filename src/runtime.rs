@@ -117,7 +117,7 @@ pub struct SpawnSpec<'a> {
 /// it on disk, the volume is the inner Docker's /var/lib/docker itself.
 pub const SLOT_DIR: &str = "/var/lib/homerunner-slot";
 
-async fn run(argv: &[&str]) -> Result<String> {
+pub async fn run(argv: &[&str]) -> Result<String> {
     let out = Command::new(argv[0])
         .args(&argv[1..])
         .output()
@@ -131,6 +131,14 @@ async fn run(argv: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Docker takes only cgroup v1 shares. The inverse of how runc turns them into a
+/// cgroup v2 weight (1024 -> 100): log10(weight) = (l^2 + 125 l) / 612 - 7/34, l = log2(shares).
+fn cpu_shares_for_weight(weight: u32) -> u64 {
+    let target = 612.0 * (f64::from(weight.clamp(1, 10_000)).log10() + 7.0 / 34.0);
+    let l = (-125.0 + (125.0f64.powi(2) + 4.0 * target).sqrt()) / 2.0;
+    (l.exp2().round() as u64).clamp(2, 262_144)
 }
 
 /// "1.5GiB", "512MiB", "3.2MB" -> bytes (docker stats human units).
@@ -617,6 +625,16 @@ impl RuntimeKind {
         Ok(())
     }
 
+    /// Change a running container's cgroup CPU weight (1-10000, the default is 100).
+    pub async fn set_cpu_weight(self, container_id: &str, weight: u32) -> Result<()> {
+        if self != RuntimeKind::Docker {
+            return Ok(());
+        }
+        let shares = cpu_shares_for_weight(weight).to_string();
+        run(&["docker", "update", "--cpu-shares", &shares, container_id]).await?;
+        Ok(())
+    }
+
     pub async fn kill(self, container_id: &str) {
         run_unchecked(&[self.cli(), "kill", container_id]).await;
     }
@@ -652,6 +670,16 @@ impl RuntimeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_shares_land_on_the_wanted_weight() {
+        // Measured with `docker update` on cgroup v2.
+        assert_eq!(cpu_shares_for_weight(100), 1024);
+        for (shares, weight) in [(2048, 174), (3072, 240)] {
+            let got = cpu_shares_for_weight(weight);
+            assert!(got.abs_diff(shares) * 100 < shares, "{weight}: {got}");
+        }
+    }
 
     #[test]
     fn parses_container_memory_units() {

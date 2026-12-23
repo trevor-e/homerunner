@@ -21,7 +21,7 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-fn window_seconds(value: &str) -> Result<Option<f64>> {
+pub fn window_seconds(value: &str) -> Result<Option<f64>> {
     if value == "all" {
         return Ok(None);
     }

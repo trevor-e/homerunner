@@ -2,6 +2,7 @@
 //! API are the sources of truth; this is history for the dashboard and
 //! post-crash reconciliation.
 
+use crate::lease::Lease;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -42,6 +43,12 @@ CREATE TABLE IF NOT EXISTS docker_caches (
   repo TEXT NOT NULL,
   slot INTEGER NOT NULL,
   last_used REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS leases (
+  project TEXT PRIMARY KEY,
+  share INTEGER NOT NULL,
+  expires_at REAL NOT NULL,
+  note TEXT
 );
 ";
 
@@ -306,6 +313,52 @@ impl Store {
         Ok(self
             .db
             .execute("DELETE FROM docker_caches WHERE name=?1", [name])?)
+    }
+
+    /// Take a CPU lease, or replace the project's current one.
+    pub fn put_lease(&self, lease: &Lease) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO leases (project, share, expires_at, note) VALUES (?1,?2,?3,?4)",
+            params![lease.project, lease.share, lease.expires_at, lease.note],
+        )?;
+        Ok(())
+    }
+
+    /// End a project's lease now; the supervisor resets its CPU weight and drops the
+    /// row. False if there was none.
+    pub fn end_lease(&self, project: &str) -> Result<bool> {
+        let changed = self
+            .db
+            .execute("UPDATE leases SET expires_at=0 WHERE project=?1", [project])?;
+        Ok(changed > 0)
+    }
+
+    /// Every lease, ended ones the supervisor hasn't handled yet included.
+    pub fn leases(&self) -> Vec<Lease> {
+        let Ok(mut statement) = self
+            .db
+            .prepare("SELECT project, share, expires_at, note FROM leases ORDER BY project")
+        else {
+            return vec![];
+        };
+        let rows = statement.query_map([], |row| {
+            Ok(Lease {
+                project: row.get(0)?,
+                share: row.get(1)?,
+                expires_at: row.get(2)?,
+                note: row.get(3)?,
+            })
+        });
+        rows.map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop a handled lease, unless it was renewed in the meantime.
+    pub fn forget_ended_lease(&self, lease: &Lease) {
+        let _ = self.db.execute(
+            "DELETE FROM leases WHERE project=?1 AND expires_at=?2",
+            params![lease.project, lease.expires_at],
+        );
     }
 
     pub fn clear_log_dir(&self, log_dir: &str) -> Result<usize> {
@@ -688,6 +741,20 @@ mod tests {
         let jobs = store.jobs_with_logs(10);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["gh_job_id"], 1);
+    }
+
+    #[test]
+    fn a_lease_renewed_while_ending_survives() {
+        let store = memory_store();
+        let mut lease = crate::lease::new_lease("me/a", 3, "1h", None).unwrap();
+        store.put_lease(&lease).unwrap();
+        assert!(store.end_lease("a").unwrap());
+        let ended = store.leases().remove(0);
+        lease.share = 4;
+        store.put_lease(&lease).unwrap();
+        store.forget_ended_lease(&ended);
+        assert_eq!(store.leases(), [lease]);
+        assert!(!store.end_lease("b").unwrap());
     }
 
     #[test]

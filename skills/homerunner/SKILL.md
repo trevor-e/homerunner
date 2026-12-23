@@ -35,6 +35,14 @@ the CLI verbs below. Every query verb takes `--json`.
    interactive shell for humans and will hang without a TTY.
 4. After pushing a fix, `homerunner jobs -n 5` shows the rerun's conclusion.
 
+## When a project's builds or CI need more of the CPU
+
+`homerunner lease <project> --for 1h --note "why"` gives it 3 shares of the CPU
+against 1 for each other busy project (`--share` up to 10), in CI and, where
+`lease_slice` is configured, in its local builds. It ends by itself; `--end` ends
+it early, and `homerunner lease` lists what others hold. It changes nothing while
+the CPU isn't contended.
+
 ## If something seems wrong with the runners themselves
 
 - `homerunner status` needs the supervisor running; if the dashboard is

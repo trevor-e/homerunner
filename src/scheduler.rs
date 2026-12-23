@@ -4,9 +4,9 @@
 //! pickups for the follow-up pushes that usually come next), then decay back
 //! to the 24/7 `reserved` floor (default 0). Listeners are event-driven —
 //! jobs reach them over the runner's own long-poll, and the supervisor reacts
-//! to local container exits and log lines. A job's end is one of those: its
-//! repo is polled right after it, for the jobs that were waiting on it. The
-//! poll only runs for repos that
+//! to local container exits and log lines. A job's start and end are among those:
+//! its repo is polled right after each, for the jobs queued with it and the ones
+//! that were waiting on it. The poll only runs for repos that
 //! can burst (max > reserved); a config where max == reserved everywhere
 //! never polls at all.
 
@@ -497,17 +497,19 @@ async fn burst_poller(app: Arc<App>) {
     }
 }
 
-/// When to look for queued jobs after one ends, in seconds from its result: the
-/// jobs that `needs:` it are queued within a few seconds, and would otherwise
-/// wait for the next poll.
-const FOLLOW_UP_POLLS_S: [u64; 2] = [2, 6];
+/// When to look for queued jobs after one starts or ends, in seconds, rather than
+/// leave them to the next poll. A push queues several jobs at once, and a waiting
+/// listener takes only one; a job's end queues the jobs that `needs:` it, within a
+/// few seconds.
+const POLLS_AFTER_START_S: &[u64] = &[2];
+const POLLS_AFTER_END_S: &[u64] = &[2, 6];
 
-async fn follow_up_polls(app: &Arc<App>, repo_cfg: &RepoConfig) {
+async fn follow_up_polls(app: &Arc<App>, repo_cfg: &RepoConfig, after_s: &[u64]) {
     if repo_cfg.max <= repo_cfg.reserved {
         return;
     }
     let mut waited = 0;
-    for at in FOLLOW_UP_POLLS_S {
+    for &at in after_s {
         tokio::time::sleep(Duration::from_secs(at - waited)).await;
         waited = at;
         burst_once(app, std::slice::from_ref(repo_cfg)).await;
@@ -1522,11 +1524,21 @@ async fn watch_logs(
             app.update_caffeinate();
             let app = app.clone();
             tokio::spawn(async move {
-                tokio::join!(top_up(&app, &repo_cfg), follow_up_polls(&app, &repo_cfg));
+                tokio::join!(
+                    top_up(&app, &repo_cfg),
+                    follow_up_polls(&app, &repo_cfg, POLLS_AFTER_END_S)
+                );
             });
         }
         if became_busy {
-            app.touch_job(&app.runners.lock().unwrap()[&name].repo_cfg.repo.clone());
+            let repo_cfg = app.runners.lock().unwrap()[&name].repo_cfg.clone();
+            app.touch_job(&repo_cfg.repo);
+            {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    follow_up_polls(&app, &repo_cfg, POLLS_AFTER_START_S).await;
+                });
+            }
             app.update_caffeinate();
             app.emit(
                 "job_started",

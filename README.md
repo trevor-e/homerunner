@@ -231,7 +231,10 @@ metadata, event, cache, and service-log retention are all bounded in config.
 
 - **Idle cost is zero by default.** A queued job is picked up by the
   supervisor's poll (every `poll_interval_s`, default 30s) and gets a fresh
-  runner. Once a job has run, `warm` listeners (default 1) stay up for
+  runner. The repo is also polled 2 seconds after each of its jobs starts,
+  and 2 and 6 seconds after it ends, so the jobs queued with it and the
+  jobs that `needs:` it don't wait for the next poll. Once a
+  job has run, `warm` listeners (default 1) stay up for
   `warm_for_min` (default 30) so the follow-up pushes get push-latency
   pickups, then decay and the repo is back to no containers. `reserved`
   listeners (default 0) stay up 24/7 instead, for repos where the 30s

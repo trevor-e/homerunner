@@ -4,7 +4,9 @@
 //! pickups for the follow-up pushes that usually come next), then decay back
 //! to the 24/7 `reserved` floor (default 0). Listeners are event-driven —
 //! jobs reach them over the runner's own long-poll, and the supervisor reacts
-//! to local container exits and log lines. The poll only runs for repos that
+//! to local container exits and log lines. A job's end is one of those: its
+//! repo is polled right after it, for the jobs that were waiting on it. The
+//! poll only runs for repos that
 //! can burst (max > reserved); a config where max == reserved everywhere
 //! never polls at all.
 
@@ -221,6 +223,8 @@ pub struct App {
     /// keyed by runner name; applied (and drained) when enrichment lands.
     pending_outcomes: Mutex<HashMap<String, Value>>,
     cleanup_lock: tokio::sync::Mutex<()>,
+    /// One burst check at a time, so two never start runners for the same job.
+    burst_lock: tokio::sync::Mutex<()>,
     service_log: Option<Mutex<crate::logging::RotatingLog>>,
 }
 
@@ -243,6 +247,7 @@ impl App {
             last_job_at: Mutex::new(HashMap::new()),
             pending_outcomes: Mutex::new(HashMap::new()),
             cleanup_lock: tokio::sync::Mutex::new(()),
+            burst_lock: tokio::sync::Mutex::new(()),
             service_log: service_log.map(Mutex::new),
         })
     }
@@ -492,11 +497,29 @@ async fn burst_poller(app: Arc<App>) {
     }
 }
 
+/// When to look for queued jobs after one ends, in seconds from its result: the
+/// jobs that `needs:` it are queued within a few seconds, and would otherwise
+/// wait for the next poll.
+const FOLLOW_UP_POLLS_S: [u64; 2] = [2, 6];
+
+async fn follow_up_polls(app: &Arc<App>, repo_cfg: &RepoConfig) {
+    if repo_cfg.max <= repo_cfg.reserved {
+        return;
+    }
+    let mut waited = 0;
+    for at in FOLLOW_UP_POLLS_S {
+        tokio::time::sleep(Duration::from_secs(at - waited)).await;
+        waited = at;
+        burst_once(app, std::slice::from_ref(repo_cfg)).await;
+    }
+}
+
 /// A listener younger than this is never preempted: it may be picking up the
 /// job it was started for.
 const PREEMPT_GRACE_S: f64 = 60.0;
 
 async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
+    let _guard = app.burst_lock.lock().await;
     // Poll every repo before acting: preemption may only take listeners from
     // repos known to have nothing queued.
     let mut queued: HashMap<String, u32> = HashMap::new();
@@ -1498,7 +1521,9 @@ async fn watch_logs(
         if let Some(repo_cfg) = released {
             app.update_caffeinate();
             let app = app.clone();
-            tokio::spawn(async move { top_up(&app, &repo_cfg).await });
+            tokio::spawn(async move {
+                tokio::join!(top_up(&app, &repo_cfg), follow_up_polls(&app, &repo_cfg));
+            });
         }
         if became_busy {
             app.touch_job(&app.runners.lock().unwrap()[&name].repo_cfg.repo.clone());

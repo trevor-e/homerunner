@@ -204,6 +204,21 @@ impl Store {
         );
     }
 
+    /// Average peak memory of the repo's last 50 measured jobs (0 without any).
+    pub fn average_peak_mem_mb(&self, repo: &str) -> f64 {
+        self.db
+            .query_row(
+                "SELECT AVG(peak_mem_mb) FROM (
+                   SELECT peak_mem_mb FROM jobs WHERE repo=?1 AND peak_mem_mb > 0
+                   ORDER BY started_at DESC LIMIT 50)",
+                params![repo],
+                |row| row.get::<_, Option<f64>>(0),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(0.0)
+    }
+
     pub fn consecutive_failures(
         &self,
         repo: &str,

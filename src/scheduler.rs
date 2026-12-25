@@ -228,6 +228,8 @@ pub struct App {
     cleanup_lock: tokio::sync::Mutex<()>,
     /// One burst check at a time, so two never start runners for the same job.
     burst_lock: tokio::sync::Mutex<()>,
+    /// Per repo, what a burst that could start nothing last logged (queued, wanted).
+    held_bursts: Mutex<HashMap<String, (u32, u32)>>,
     service_log: Option<Mutex<crate::logging::RotatingLog>>,
 }
 
@@ -251,6 +253,7 @@ impl App {
             pending_outcomes: Mutex::new(HashMap::new()),
             cleanup_lock: tokio::sync::Mutex::new(()),
             burst_lock: tokio::sync::Mutex::new(()),
+            held_bursts: Mutex::new(HashMap::new()),
             service_log: service_log.map(Mutex::new),
         })
     }
@@ -552,6 +555,9 @@ const PREEMPT_GRACE_S: f64 = 60.0;
 
 async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
     let _guard = app.burst_lock.lock().await;
+    if app.github.limited_for().is_some() {
+        return;
+    }
     // Poll every repo before acting: preemption may only take listeners from
     // repos known to have nothing queued.
     let counts = bursty.iter().map(|repo_cfg| async move {
@@ -575,12 +581,19 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
         .into_iter()
         .flatten()
         .collect();
+    if let Some(left) = app.github.limited_for() {
+        let left = left.as_secs();
+        app.log(
+            "warn",
+            "github",
+            &format!("over GitHub's request limit; not looking for queued jobs for {left}s"),
+        );
+    }
     for repo_cfg in bursty {
-        let Some(&waiting) = queued.get(&repo_cfg.repo).filter(|n| **n > 0) else {
-            continue;
-        };
+        let waiting = queued.get(&repo_cfg.repo).copied().unwrap_or(0);
         let mut want = burst_need(&app.runners.lock().unwrap(), repo_cfg, waiting);
         if want == 0 {
+            app.held_bursts.lock().unwrap().remove(&repo_cfg.repo);
             continue;
         }
         // While runners keep failing (spawn errors, exits without a job),
@@ -628,6 +641,9 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
         } else {
             String::new()
         };
+        if !news_in_burst(app, &repo_cfg.repo, waiting, want, started) {
+            continue;
+        }
         app.log(
             "info",
             "burst",
@@ -641,6 +657,17 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
             json!({"repo": repo_cfg.repo, "queued": waiting, "starting": started, "wanted": want}),
         );
     }
+}
+
+/// Whether a burst is worth logging: always when it started something, and once
+/// for each new pair of numbers while nothing can start, not at every poll.
+fn news_in_burst(app: &App, repo: &str, waiting: u32, want: u32, started: u32) -> bool {
+    let mut held = app.held_bursts.lock().unwrap();
+    if started > 0 {
+        held.remove(repo);
+        return true;
+    }
+    held.insert(repo.to_string(), (waiting, want)) != Some((waiting, want))
 }
 
 /// How many runners to start for `queued` jobs: one per job without a

@@ -6,6 +6,7 @@
 //! against the hourly request limit.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -20,6 +21,8 @@ pub struct GitHub {
     token: Mutex<Option<String>>,
     /// The queued-jobs poll's last answers, per repo and then per URL.
     polled: Mutex<HashMap<String, Answers>>,
+    /// Set when GitHub refuses a request over its limits: no polling until then.
+    limited_until: std::sync::Mutex<Option<Instant>>,
 }
 
 type Answers = HashMap<String, Answer>;
@@ -70,6 +73,7 @@ impl GitHub {
             auth_source: auth_source.to_string(),
             token: Mutex::new(None),
             polled: Mutex::new(HashMap::new()),
+            limited_until: std::sync::Mutex::new(None),
         }
     }
 
@@ -135,7 +139,11 @@ impl GitHub {
                 .get("etag")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
+            let headers = resp.headers().clone();
             let value: Value = resp.json().await.unwrap_or(Value::Null);
+            if let Some(wait) = limit_wait(status, &headers, &value) {
+                *self.limited_until.lock().unwrap() = Some(Instant::now() + wait);
+            }
             if status.is_client_error() || status.is_server_error() {
                 bail!("{method} {url} -> {status}: {value}");
             }
@@ -148,18 +156,29 @@ impl GitHub {
         self.request(reqwest::Method::GET, url, None).await
     }
 
+    /// How much longer GitHub asked us to hold off, if it did.
+    pub fn limited_for(&self) -> Option<Duration> {
+        let until = (*self.limited_until.lock().unwrap())?;
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
     /// GET through `last`, the previous poll's answers, moving the one used into
     /// `now`: what a poll doesn't ask for again (a finished run's jobs) is dropped.
+    /// A request that fails leaves its earlier answer in `last`.
     async fn get_polled(
         &self,
         url: String,
         last: &mut Answers,
         now: &mut Answers,
     ) -> Result<Value> {
-        let known = last.remove(&url);
-        let etag = known.as_ref().map(|answer| answer.etag.as_str());
+        if let Some(left) = self.limited_for() {
+            bail!("over GitHub's request limit for {} s more", left.as_secs());
+        }
+        let etag = last.get(&url).map(|answer| answer.etag.as_str());
         let answer = match self.send(reqwest::Method::GET, &url, None, etag).await? {
-            Reply::Unchanged => known.context("304 without an earlier answer")?,
+            Reply::Unchanged => last.remove(&url).context("304 without an earlier answer")?,
             Reply::Body {
                 etag: Some(etag),
                 value: body,
@@ -259,13 +278,32 @@ impl GitHub {
     pub async fn count_queued_jobs(&self, repo: &str, our_labels: &[String]) -> Result<u32> {
         let mut last = self.polled.lock().await.remove(repo).unwrap_or_default();
         let mut now = Answers::new();
+        let count = self
+            .count_queued_since(repo, our_labels, &mut last, &mut now)
+            .await;
+        if count.is_err() {
+            // Keep every earlier answer, so the next poll isn't a full one.
+            last.extend(now);
+            now = last;
+        }
+        self.polled.lock().await.insert(repo.to_string(), now);
+        count
+    }
+
+    async fn count_queued_since(
+        &self,
+        repo: &str,
+        our_labels: &[String],
+        last: &mut Answers,
+        now: &mut Answers,
+    ) -> Result<u32> {
         let mut count = 0u32;
         for status in ["queued", "in_progress"] {
             let runs = self
                 .get_polled(
                     format!("/repos/{repo}/actions/runs?status={status}&per_page=10"),
-                    &mut last,
-                    &mut now,
+                    last,
+                    now,
                 )
                 .await?;
             for run in runs["workflow_runs"].as_array().into_iter().flatten() {
@@ -275,8 +313,8 @@ impl GitHub {
                         format!(
                             "/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
                         ),
-                        &mut last,
-                        &mut now,
+                        last,
+                        now,
                     )
                     .await?;
                 for job in jobs["jobs"].as_array().into_iter().flatten() {
@@ -295,7 +333,6 @@ impl GitHub {
                 }
             }
         }
-        self.polled.lock().await.insert(repo.to_string(), now);
         Ok(count)
     }
 
@@ -331,6 +368,37 @@ impl GitHub {
         }
         Ok(jobs)
     }
+}
+
+/// How long to hold off after an answer, when it is GitHub refusing a request over
+/// its limits: its Retry-After, else until the hourly limit resets if that is used
+/// up, else the minute GitHub asks for after a secondary limit. A 403 for anything
+/// else (a token without access) is not a limit.
+fn limit_wait(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &Value,
+) -> Option<Duration> {
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+    let too_many = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+    if !too_many && status != reqwest::StatusCode::FORBIDDEN {
+        return None;
+    }
+    let seconds = if let Some(after) = number("retry-after") {
+        after
+    } else if number("x-ratelimit-remaining") == Some(0) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        number("x-ratelimit-reset")?.saturating_sub(now) + 1
+    } else if too_many
+        || body["message"]
+            .as_str()
+            .is_some_and(|text| text.to_lowercase().contains("rate limit"))
+    {
+        60
+    } else {
+        return None;
+    };
+    Some(Duration::from_secs(seconds.clamp(1, 3600)))
 }
 
 /// Seconds since the epoch for a UTC time written `2026-12-15T06:24:43Z` (GitHub)
@@ -375,6 +443,8 @@ mod tests {
         bodies: HashMap<String, Value>,
         /// (url, status answered)
         answered: Vec<(String, u16)>,
+        /// Refuse this URL, with this Retry-After.
+        refuse: Option<(String, u64)>,
     }
 
     async fn answer(
@@ -384,6 +454,11 @@ mod tests {
     ) -> Response {
         let mut fake = fake.lock().unwrap();
         let url = uri.to_string();
+        if let Some((_, after)) = fake.refuse.clone().filter(|(refused, _)| *refused == url) {
+            fake.answered.push((url, 429));
+            let after = [("retry-after", after.to_string())];
+            return (StatusCode::TOO_MANY_REQUESTS, after, "{}").into_response();
+        }
         let body = fake.bodies.get(&url).cloned().unwrap_or(json!({}));
         let etag = format!("\"{}\"", body.to_string().replace('"', "'"));
         let same = headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(&etag);
@@ -441,6 +516,19 @@ mod tests {
         assert_eq!(poll().await, (1, all([200, 200, 200])));
         assert_eq!(poll().await, (1, all([304, 304, 304])));
 
+        // GitHub refuses part of a poll: no more requests until it says so, and the
+        // earlier answers are still there for the poll after that.
+        fake.lock().unwrap().refuse = Some((RUNNING.to_string(), 30));
+        assert!(github.count_queued_jobs("o/r", &labels).await.is_err());
+        let left = github.limited_for().unwrap().as_secs();
+        assert!((28..=30).contains(&left), "{left}");
+        fake.lock().unwrap().answered.clear();
+        assert!(github.count_queued_jobs("o/r", &labels).await.is_err());
+        assert_eq!(fake.lock().unwrap().answered, vec![]);
+        fake.lock().unwrap().refuse = None;
+        *github.limited_until.lock().unwrap() = None;
+        assert_eq!(poll().await, (1, all([304, 304, 304])));
+
         // A second job is queued: only the changed answer is sent again.
         set(JOBS, json!({"jobs": [job("queued"), job("queued")]}));
         assert_eq!(poll().await, (2, all([304, 304, 200])));
@@ -449,6 +537,37 @@ mod tests {
         set(RUNNING, json!({"workflow_runs": []}));
         assert_eq!(poll().await.0, 0);
         assert!(!github.polled.lock().await["o/r"].contains_key(JOBS));
+    }
+
+    #[test]
+    fn waits_as_long_as_github_asks_and_only_for_its_limits() {
+        let wait = |status: u16, headers: &[(&'static str, String)], message: &str| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(*name, value.parse().unwrap());
+            }
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            limit_wait(status, &map, &json!({"message": message})).map(|wait| wait.as_secs())
+        };
+        let reset = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let used_up = [
+            ("x-ratelimit-remaining", "0".to_string()),
+            ("x-ratelimit-reset", reset.to_string()),
+        ];
+        assert_eq!(wait(429, &[("retry-after", "17".into())], ""), Some(17));
+        let hourly = wait(403, &used_up, "API rate limit exceeded").unwrap();
+        assert!((599..=601).contains(&hourly), "{hourly}");
+        let secondary = "You have exceeded a secondary rate limit";
+        assert_eq!(wait(403, &[], secondary), Some(60));
+        assert_eq!(wait(429, &[], ""), Some(60));
+        let plenty = [("x-ratelimit-remaining", "4000".to_string())];
+        assert_eq!(wait(403, &plenty, "Resource not accessible"), None);
+        assert_eq!(wait(200, &used_up, ""), None);
+        assert_eq!(wait(500, &[], ""), None);
     }
 
     #[test]

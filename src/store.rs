@@ -9,17 +9,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS runners (
-  name TEXT PRIMARY KEY,
-  repo TEXT NOT NULL,
-  runtime TEXT NOT NULL,
-  container_id TEXT,
-  gh_runner_id INTEGER,
-  state TEXT NOT NULL,
-  created_at REAL NOT NULL,
-  ended_at REAL,
-  exit_code INTEGER
-);
 CREATE TABLE IF NOT EXISTS jobs (
   gh_job_id INTEGER PRIMARY KEY,
   repo TEXT NOT NULL,
@@ -76,8 +65,6 @@ pub struct JobFilter<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockerCacheRecord {
     pub name: String,
-    pub repo: String,
-    pub slot: u32,
     pub last_used: f64,
 }
 
@@ -130,28 +117,6 @@ impl Store {
         let db = Connection::open(path)?;
         db.pragma_update(None, "query_only", "ON")?;
         Ok(Self { db })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_runner(
-        &self,
-        name: &str,
-        repo: &str,
-        runtime: &str,
-        container_id: &str,
-        gh_runner_id: Option<i64>,
-        state: &str,
-        created_at: f64,
-        ended_at: Option<f64>,
-        exit_code: Option<i64>,
-    ) {
-        let _ = self.db.execute(
-            "INSERT INTO runners (name, repo, runtime, container_id, gh_runner_id, state, created_at, ended_at, exit_code)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(name) DO UPDATE SET repo=?2, runtime=?3, container_id=?4, gh_runner_id=?5,
-               state=?6, created_at=?7, ended_at=?8, exit_code=?9",
-            params![name, repo, runtime, container_id, gh_runner_id, state, created_at, ended_at, exit_code],
-        );
     }
 
     pub fn job_started(
@@ -290,18 +255,13 @@ impl Store {
     }
 
     pub fn docker_cache_records(&self) -> Vec<DockerCacheRecord> {
-        let Ok(mut stmt) = self
-            .db
-            .prepare("SELECT name, repo, slot, last_used FROM docker_caches")
-        else {
+        let Ok(mut stmt) = self.db.prepare("SELECT name, last_used FROM docker_caches") else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map([], |row| {
             Ok(DockerCacheRecord {
                 name: row.get(0)?,
-                repo: row.get(1)?,
-                slot: row.get(2)?,
-                last_used: row.get(3)?,
+                last_used: row.get(1)?,
             })
         }) else {
             return Vec::new();
@@ -763,13 +723,9 @@ mod tests {
         store.touch_docker_cache("cache-0", "owner/repo", 0);
         let first = store.docker_cache_records().pop().unwrap();
         assert_eq!(first.name, "cache-0");
-        assert_eq!(first.repo, "owner/repo");
-        assert_eq!(first.slot, 0);
 
         store.touch_docker_cache("cache-0", "owner/renamed", 2);
         let updated = store.docker_cache_records().pop().unwrap();
-        assert_eq!(updated.repo, "owner/renamed");
-        assert_eq!(updated.slot, 2);
         assert!(updated.last_used >= first.last_used);
 
         assert_eq!(store.forget_docker_cache("cache-0").unwrap(), 1);

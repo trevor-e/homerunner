@@ -74,8 +74,6 @@ pub enum RunnerState {
     /// teardown (post-mortem capture, removal, cleanup) is under way. Holds
     /// no runner slot, so a queued job never waits behind a teardown.
     Draining,
-    Exited,
-    Failed,
 }
 
 impl RunnerState {
@@ -85,8 +83,6 @@ impl RunnerState {
             RunnerState::Listening => "listening",
             RunnerState::Busy => "busy",
             RunnerState::Draining => "draining",
-            RunnerState::Exited => "exited",
-            RunnerState::Failed => "failed",
         }
     }
     fn live(self) -> bool {
@@ -374,23 +370,6 @@ impl App {
         }
         info.exited |= exited;
         Some(info.clone())
-    }
-
-    fn record_runner(&self, name: &str, ended_at: Option<f64>, exit_code: Option<i64>) {
-        let Some(info) = self.runners.lock().unwrap().get(name).cloned() else {
-            return;
-        };
-        self.store.lock().unwrap().record_runner(
-            name,
-            &info.repo_cfg.repo,
-            info.repo_cfg.runtime.name(),
-            &info.container_id,
-            info.gh_runner_id,
-            info.state.name(),
-            info.created_at,
-            ended_at,
-            exit_code,
-        );
     }
 
     fn update_caffeinate(&self) {
@@ -1153,7 +1132,6 @@ async fn launch_runner(app: &Arc<App>, repo_cfg: &RepoConfig, name: String) -> b
                 current.container_id = container_id.clone();
             }
             start_watchers(app, &name, repo_cfg.runtime, &container_id);
-            app.record_runner(&name, None, None);
             app.log(
                 "info",
                 "spawn",
@@ -1166,15 +1144,11 @@ async fn launch_runner(app: &Arc<App>, repo_cfg: &RepoConfig, name: String) -> b
             true
         }
         Err(err) => {
-            if let Some(info) = app.runners.lock().unwrap().get_mut(&name) {
-                info.state = RunnerState::Failed;
-            }
             *app.backoff
                 .lock()
                 .unwrap()
                 .entry(repo_cfg.repo.clone())
                 .or_default() += 1;
-            app.record_runner(&name, Some(now()), None);
             app.runners.lock().unwrap().remove(&name);
             app.log("error", "spawn", &format!("{name} failed: {err}"));
             false
@@ -1453,13 +1427,6 @@ async fn watch_exit(
         run_cleanup(&app).await;
     }
 
-    {
-        let mut runners = app.runners.lock().unwrap();
-        if let Some(info) = runners.get_mut(&name) {
-            info.state = RunnerState::Exited;
-        }
-    }
-    app.record_runner(&name, Some(now()), Some(code));
     app.runners.lock().unwrap().remove(&name);
     let teardown_s = now() - exited_at;
 

@@ -518,3 +518,48 @@ fn job_lines_are_timed_by_the_runner_timestamp() {
     assert_eq!(line_time(bare, 1_797_315_000.0), 1_797_315_000.0);
     assert_eq!(line_time(bare, now + 7_200.0), now + 7_200.0);
 }
+
+#[test]
+fn runners_just_started_count_for_the_memory_they_will_use() {
+    const GB: u64 = 1024 * 1024 * 1024;
+    let heavy = repo("owner/heavy", 0, 5);
+    let mut app = app(vec![heavy.clone()], 8);
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .config
+        .min_available_memory_gb = 1;
+    {
+        let store = app.store.lock().unwrap();
+        for (id, peak_gb) in [(1, 2.0), (2, 6.0)] {
+            store.job_started(
+                &json!({"job_id": id}),
+                "owner/heavy",
+                "old",
+                Some(id as f64),
+            );
+            store.set_job_resources(id, peak_gb * 1024.0, false, None, None);
+        }
+    }
+    let add = |name: &str, state, used_gb, age_s| {
+        let mut info = RunnerInfo::new(heavy.clone(), state, String::new());
+        info.mem_bytes = used_gb * GB;
+        info.created_at -= age_s;
+        app.runners.lock().unwrap().insert(name.into(), info);
+    };
+    add("starting", RunnerState::Starting, 0, 0.0); // the average, 4 GB, still to come
+    add("busy", RunnerState::Busy, 1, 300.0); // 3 GB
+    add("grown", RunnerState::Busy, 9, 300.0); // nothing more
+    add("idle", RunnerState::Listening, 0, 300.0); // no job on its way
+    add("done", RunnerState::Draining, 0, 300.0);
+    assert!((memory_still_to_come_gb(&app) - 7.0).abs() < 1e-6);
+
+    // More still to come than any host has: no new runner, whatever is free now.
+    app.store
+        .lock()
+        .unwrap()
+        .set_job_resources(2, 1e9, false, None, None);
+    assert_eq!(
+        memory_allows_spawn(&app),
+        host_memory_available_gb().is_none()
+    );
+}

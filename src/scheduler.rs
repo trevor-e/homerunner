@@ -605,6 +605,10 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
         // not hold up the others or the next poll.
         let mut started = 0;
         for _ in 0..want {
+            // Each one started counts against the memory left for the next.
+            if started > 0 && !memory_allows_spawn(app) {
+                break;
+            }
             let Some(name) = reserve_new_runner(app, repo_cfg) else {
                 break;
             };
@@ -615,11 +619,11 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
                 launch_runner(&app, &repo_cfg, name).await;
             });
         }
-        // Fewer than wanted: the global cap after preemption, or every cache
-        // lane still mounted by a container that hasn't exited yet.
+        // Fewer than wanted: the global cap after preemption, every cache lane
+        // still mounted by a container that hasn't exited yet, or no memory left.
         let held = if started < want {
             format!(
-                " ({} held back: no free slot or cache lane)",
+                " ({} held back: no free slot, cache lane or memory)",
                 want - started
             )
         } else {
@@ -946,23 +950,29 @@ async fn top_up(app: &Arc<App>, repo_cfg: &RepoConfig) {
     }
 }
 
-/// Whether the host has room for another runner. Logs only when the answer
-/// changes, so a long hold doesn't flood the journal.
+/// Whether the host has room for another runner, once the ones just started have
+/// grown to what their repo's jobs use: a burst starts several within seconds, all
+/// before any of them shows up in MemAvailable. Logs only when the answer changes,
+/// so a long hold doesn't flood the journal.
 fn memory_allows_spawn(app: &Arc<App>) -> bool {
     static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let min_gb = app.config.min_available_memory_gb;
     if min_gb == 0 {
         return true;
     }
-    let Some(available_gb) = host_memory_available_gb() else {
+    let Some(host_gb) = host_memory_available_gb() else {
         return true;
     };
+    let available_gb = host_gb - memory_still_to_come_gb(app);
     let allows = available_gb >= min_gb as f64;
     if HOLDING.swap(!allows, std::sync::atomic::Ordering::Relaxed) == allows {
         let msg = if allows {
             format!("{available_gb:.1} GiB available again; starting runners")
         } else {
-            format!("only {available_gb:.1} GiB available (min {min_gb}); holding new runners")
+            format!(
+                "only {available_gb:.1} GiB available after what running jobs still need \
+                 (min {min_gb}); holding new runners"
+            )
         };
         app.log("info", "memory", &msg);
         app.emit(
@@ -971,6 +981,32 @@ fn memory_allows_spawn(app: &Arc<App>) -> bool {
         );
     }
     allows
+}
+
+/// GiB that runners with a job, or about to get one, have yet to use: for each, its
+/// repo's average peak less what it uses now.
+fn memory_still_to_come_gb(app: &Arc<App>) -> f64 {
+    let ts = now();
+    let using: Vec<(String, f64)> = app
+        .runners
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|r| match r.state {
+            RunnerState::Starting | RunnerState::Busy => true,
+            RunnerState::Listening => ts - r.created_at < PREEMPT_GRACE_S,
+            _ => false,
+        })
+        .map(|r| (r.repo_cfg.repo.clone(), r.mem_bytes as f64))
+        .collect();
+    let store = app.store.lock().unwrap();
+    using
+        .iter()
+        .map(|(repo, bytes)| {
+            let peak_gb = store.average_peak_mem_mb(repo) / 1024.0;
+            (peak_gb - bytes / (1024.0 * 1024.0 * 1024.0)).max(0.0)
+        })
+        .sum()
 }
 
 /// MemAvailable from /proc/meminfo, in GiB (None off Linux).

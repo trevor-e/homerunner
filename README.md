@@ -161,8 +161,9 @@ Then set `runs-on: [self-hosted, linux, x64]` in your workflows.
 - `cpus` and `memory_gb` (in `[defaults]` or per repo) cap each runner
   container with Docker's `--cpus` and `--memory`; the job's service
   containers run inside it and share the cap. `min_available_memory_gb` in
-  `[supervisor]` holds new runners while the host's MemAvailable is below it,
-  so a burst of heavy jobs queues instead of swapping. All are off by default.
+  `[supervisor]` holds new runners while the host's MemAvailable, less what the
+  runners just started will still use (their repo's average job peak), is below
+  it, so a burst of heavy jobs queues instead of swapping. All are off by default.
 - Repos with jobs running split the CPU evenly, however many runners each has
   (Docker's `--cpu-shares`, updated as jobs come and go). `homerunner lease
   <project>` counts one as 3 (`--share` up to 10) for 2 hours (`--for` up to

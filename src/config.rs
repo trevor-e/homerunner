@@ -202,8 +202,9 @@ pub struct Config {
     /// A slot's build cache (`HOMERUNNER_BUILD_CACHE`) is wiped at runner start
     /// once it grows past this many GiB.
     pub build_cache_max_gb: u64,
-    /// Don't start another runner while the host's MemAvailable is below this
-    /// many GiB, so a burst of heavy jobs queues instead of swapping (0 = off).
+    /// Don't start another runner while the host's MemAvailable, less what running
+    /// jobs are still expected to use, is below this many GiB, so a burst of heavy
+    /// jobs queues instead of swapping (0 = off).
     pub min_available_memory_gb: u64,
     /// Hold new runners while a container create or removal has been running
     /// this many seconds: dockerd is stalled on the disk (0 = off).

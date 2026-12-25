@@ -54,7 +54,7 @@ warm_for_min = 60
 max = 3
 
 [[repos]]
-repo = "trevor-e/sidequest"    # low-traffic repo: never warm, ~30s pickup latency
+repo = "trevor-e/sidequest"    # low-traffic repo: never warm, ~5s pickup latency
 warm = 0
 max = 1
 

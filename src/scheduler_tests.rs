@@ -402,6 +402,17 @@ fn burst_counts_starting_runners_and_respects_the_repo_max() {
 }
 
 #[test]
+fn a_burst_that_starts_nothing_is_logged_once_per_change() {
+    let app = app(vec![repo("owner/a", 0, 2)], 2);
+    assert!(news_in_burst(&app, "owner/a", 3, 1, 0));
+    assert!(!news_in_burst(&app, "owner/a", 3, 1, 0));
+    assert!(news_in_burst(&app, "owner/a", 4, 1, 0));
+    assert!(news_in_burst(&app, "owner/a", 4, 1, 1));
+    assert!(news_in_burst(&app, "owner/a", 4, 1, 1));
+    assert!(news_in_burst(&app, "owner/a", 4, 1, 0));
+}
+
+#[test]
 fn preemption_takes_only_idle_listeners_of_repos_with_nothing_queued() {
     let needy = repo("owner/needy", 0, 5);
     let idle_repo = repo("owner/idle", 0, 2);

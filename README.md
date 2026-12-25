@@ -263,8 +263,12 @@ metadata, event, cache, and service-log retention are all bounded in config.
   job; `caffeinate` only holds the Mac awake while one is running.
 - Add a `concurrency` block with `cancel-in-progress` to your workflows, or
   superseded pushes hold runners.
-- Rebuild the image when `actions/runner` releases move on — GitHub rejects
-  runners that are a few versions stale (the supervisor logs the latest daily).
+- GitHub rejects runners that are a few versions stale, so the supervisor
+  checks daily for a new `actions/runner` and swaps it into the image, leaving
+  the toolchains alone. The image from before is kept as
+  `homerunner-runner:previous`; to go back, tag it `homerunner-runner:local`.
+  This covers the default image on Docker. On apple/container, or with your own
+  `image`, rebuild when releases move on.
 - Jobs queue while the Mac sleeps; `caffeinate = true` keeps it awake mid-job.
 
 ## Development

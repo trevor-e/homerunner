@@ -265,7 +265,7 @@ pub fn load(path: &Path) -> Result<Config> {
                 .image
                 .clone()
                 .or_else(|| d.image.clone())
-                .unwrap_or_else(|| "homerunner-runner:local".into()),
+                .unwrap_or_else(|| crate::image::DEFAULT_IMAGE.into()),
             reserved: o.reserved.or(d.reserved).unwrap_or(0),
             warm: o.warm.or(d.warm).unwrap_or(1),
             warm_for_min: o.warm_for_min.or(d.warm_for_min).unwrap_or(30),

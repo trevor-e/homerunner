@@ -1,4 +1,4 @@
-FROM ghcr.io/actions/actions-runner:2.337.0
+FROM ghcr.io/actions/actions-runner:2.339.1
 
 USER root
 ENV DEBIAN_FRONTEND=noninteractive

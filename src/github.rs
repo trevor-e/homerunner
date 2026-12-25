@@ -1,5 +1,5 @@
 //! GitHub REST client. Calls are event-driven (spawn, busy transition,
-//! startup sweep, daily staleness check) plus the scheduler's slow
+//! startup sweep) plus the scheduler's slow
 //! queued-jobs poll for repos that can burst; listening runners hear about
 //! jobs over their own long-poll to GitHub's broker.
 

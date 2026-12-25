@@ -1,4 +1,5 @@
-FROM ghcr.io/actions/actions-runner:2.339.1
+# homerunner swaps in newer runners daily without rebuilding this (refresh.Dockerfile).
+FROM ghcr.io/actions/actions-runner:latest
 
 USER root
 ENV DEBIAN_FRONTEND=noninteractive

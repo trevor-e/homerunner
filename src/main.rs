@@ -2,6 +2,7 @@ mod agent;
 mod cleanup;
 mod config;
 mod github;
+mod image;
 mod lease;
 mod log_search;
 mod logging;
@@ -462,7 +463,7 @@ fn default_image(cfg: &config::Config) -> String {
     cfg.repos
         .first()
         .map(|rc| rc.image.clone())
-        .unwrap_or_else(|| "homerunner-runner:local".into())
+        .unwrap_or_else(|| image::DEFAULT_IMAGE.into())
 }
 
 fn image_exists(image: &str, runtime: config::RuntimeKind) -> bool {
@@ -504,6 +505,30 @@ fn build_image(image: &str, runtime: config::RuntimeKind, cfg: &config::Config) 
         dir.join("job-completed.sh"),
         include_str!("../images/runner/job-completed.sh"),
     )?;
+    let pulled = StdCommand::new(builder)
+        .args(["image", "pull", image::LATEST_RUNNER])
+        .status()
+        .with_context(|| format!("failed to run `{builder}` — is the runtime running?"))?;
+    anyhow::ensure!(pulled.success(), "{builder} image pull failed");
+    // So the daily runner update (image.rs) knows this image already has it.
+    let mut label = Vec::new();
+    if runtime == config::RuntimeKind::Docker {
+        let out = StdCommand::new(builder)
+            .args([
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                image::LATEST_RUNNER,
+            ])
+            .output()?;
+        label.push("--label".to_string());
+        label.push(format!(
+            "{}={}",
+            image::RUNNER_SOURCE_LABEL,
+            String::from_utf8_lossy(&out.stdout).trim()
+        ));
+    }
     println!("building {image} via `{builder} build` (first build downloads the base image; takes a few minutes)");
     let status = StdCommand::new(builder)
         .args([
@@ -516,10 +541,9 @@ fn build_image(image: &str, runtime: config::RuntimeKind, cfg: &config::Config) 
             &format!("RUST_TOOLCHAINS={}", cfg.rust_toolchains.join(" ")),
             "--build-arg",
             &format!("CARGO_TOOLS={}", cfg.cargo_tools.join(";")),
-            "-t",
-            image,
-            ".",
         ])
+        .args(&label)
+        .args(["-t", image, "."])
         .current_dir(&dir)
         .status()
         .with_context(|| format!("failed to run `{builder} build` — is the runtime running?"))?;
@@ -592,6 +616,7 @@ async fn run(cfg: config::Config) -> Result<()> {
     let app = scheduler::App::new(cfg, github, store, logging::from_environment());
 
     scheduler::start(app.clone()).await;
+    tokio::spawn(image::keep_runner_current(app.clone()));
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await

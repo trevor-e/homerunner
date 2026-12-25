@@ -30,7 +30,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jobs/{id}/logs", get(log_viewer))
         .route("/runners/{name}/logs", get(log_viewer))
         .route("/api/state", get(state))
-        .route("/api/rate", get(rate))
         .route("/events", get(events))
         .route("/api/runners/{name}/logs", get(runner_logs))
         .route("/api/jobs/{id}", get(job))
@@ -283,17 +282,6 @@ async fn state(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
         snapshot["events"] = serde_json::Value::Array(store.recent_events(50));
     }
     Json(snapshot)
-}
-
-async fn rate(State(app): State<Arc<App>>) -> impl IntoResponse {
-    match app.github.rate_limit().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
 }
 
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

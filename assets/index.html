@@ -49,10 +49,8 @@
   .header-left { display: flex; align-items: center; min-width: 0; }
   .header-title { font-weight:650; }
   .header-actions { display: flex; align-items: center; gap: 9px; }
-  .kbd { border: 1px solid var(--line-bright); background: var(--panel); color: var(--faint); border-radius: 5px; padding: 1px 5px; font: 10px/1.4 "SFMono-Regular", monospace; }
   .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 32px; padding: 0 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-2); color: var(--muted); cursor: pointer; transition: .15s ease; }
   .btn:hover { color: var(--text); border-color: var(--line-bright); transform: translateY(-1px); }
-  .btn.primary { background: rgba(93,228,199,.09); border-color: rgba(93,228,199,.28); color: var(--cyan); }
   .btn.icon { width: 32px; padding: 0; }
   .btn.spin svg { animation: rotate .7s linear infinite; }
   @keyframes rotate { to { transform: rotate(360deg); } }
@@ -112,10 +110,8 @@
   .link:hover { color: #a9c1ff; }
   .status { display: inline-flex; align-items: center; gap: 6px; height: 23px; padding: 0 8px; border-radius: 5px; font-size: 10px; font-weight: 680; text-transform: uppercase; letter-spacing: .04em; background: rgba(130,144,163,.09); color: var(--muted); }
   .status::before { content:""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 7px currentColor; }
-  .status.success, .status.listening { color: var(--cyan); background: rgba(93,228,199,.08); }
-  .status.failure { color: var(--red); background: rgba(247,118,142,.09); }
+  .status.listening { color: var(--cyan); background: rgba(93,228,199,.08); }
   .status.busy { color: var(--amber); background: rgba(224,175,104,.09); }
-  .status.cancelled { color: var(--muted); }
   .status.busy::before { animation: pulse 1.4s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .25; } }
   .table-action { display: inline-flex; height: 26px; align-items: center; gap: 5px; padding: 0 8px; color: var(--muted); border: 1px solid transparent; border-radius: 5px; cursor: pointer; background: transparent; }

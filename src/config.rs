@@ -195,7 +195,8 @@ pub struct Config {
     /// Rotation policy used by the installed launchd service log.
     pub service_log_max_bytes: u64,
     pub service_log_backups: u32,
-    /// Queued-jobs poll cadence for repos that can burst (max > reserved).
+    /// Queued-jobs poll cadence for repos that can burst (max > reserved). An
+    /// unchanged answer costs none of GitHub's hourly requests (github.rs).
     pub poll_interval_s: u64,
     /// Remove unused per-slot Docker caches after this many days (0 = off).
     pub docker_cache_max_age_days: u64,
@@ -439,7 +440,7 @@ pub fn load(path: &Path) -> Result<Config> {
             .unwrap_or(10)
             .saturating_mul(1024 * 1024),
         service_log_backups: raw.supervisor.service_log_backups.unwrap_or(3),
-        poll_interval_s: raw.supervisor.poll_interval_s.unwrap_or(30),
+        poll_interval_s: raw.supervisor.poll_interval_s.unwrap_or(5),
         docker_cache_max_age_days: raw.supervisor.docker_cache_max_age_days.unwrap_or(30),
         build_cache_max_gb: raw.supervisor.build_cache_max_gb.unwrap_or(25),
         min_available_memory_gb: raw.supervisor.min_available_memory_gb.unwrap_or(0),

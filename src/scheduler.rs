@@ -505,7 +505,7 @@ async fn run_cleanup(app: &Arc<App>) {
     }
 }
 
-/// Slow queued-jobs poll, only for repos that can burst (max > reserved —
+/// Queued-jobs poll, only for repos that can burst (max > reserved —
 /// which includes fully on-demand repos with reserved = 0). Spawns until
 /// every queued job has a listener, within per-repo and global caps,
 /// stopping other repos' idle listeners when the global cap is what's in
@@ -554,24 +554,27 @@ async fn burst_once(app: &Arc<App>, bursty: &[RepoConfig]) {
     let _guard = app.burst_lock.lock().await;
     // Poll every repo before acting: preemption may only take listeners from
     // repos known to have nothing queued.
-    let mut queued: HashMap<String, u32> = HashMap::new();
-    for repo_cfg in bursty {
+    let counts = bursty.iter().map(|repo_cfg| async move {
         if app
             .degraded
             .lock()
             .unwrap()
             .contains_key(repo_cfg.runtime.name())
         {
-            continue;
+            return None;
         }
-        if let Ok(count) = app
+        let count = app
             .github
             .count_queued_jobs(&repo_cfg.repo, &repo_cfg.labels)
             .await
-        {
-            queued.insert(repo_cfg.repo.clone(), count);
-        }
-    }
+            .ok()?;
+        Some((repo_cfg.repo.clone(), count))
+    });
+    let queued: HashMap<String, u32> = futures::future::join_all(counts)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     for repo_cfg in bursty {
         let Some(&waiting) = queued.get(&repo_cfg.repo).filter(|n| **n > 0) else {
             continue;
